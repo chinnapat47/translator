@@ -17,11 +17,14 @@
   const API_BASE = 'https://translator-o53c.onrender.com';
   const API_URL = API_BASE + '/translate';
 
-  const MAX_CONCURRENT = 3;          // แปลพร้อมกันได้กี่รูป
+  const MAX_CONCURRENT = 4;          // แปลพร้อมกันได้กี่รูป
   const FAST_INTERVAL_MS = 1200;     // เว้นระยะระหว่างคำขอตามปกติ
   const SLOW_INTERVAL_MS = 6500;     // ถ้าเจอ 429 (โควต้าต่อนาทีเต็ม) จะเปลี่ยนมาใช้ค่านี้ไปจนปิดหน้า
   const USE_PREV_IMAGE = false;      // true = ส่งรูปก่อนหน้าไปช่วยดูบริบทตัวละคร (แม่นขึ้นเล็กน้อย แต่ช้าลงเกือบเท่าตัว)
-  const LOOKAHEAD_PX = 2500;         // เริ่มแปลรูปที่อยู่ถัดลงไปล่วงหน้ากี่พิกเซล (ยิ่งมากยิ่งไม่ต้องรอ แต่ใช้โควต้าไวขึ้น)
+  const LOOKAHEAD_PX = 5000;         // เริ่มแปลรูปที่อยู่ถัดลงไปล่วงหน้ากี่พิกเซล (ยิ่งมากยิ่งไม่ต้องรอ แต่ใช้โควต้าไวขึ้น)
+  const PREFETCH_PAGES = 2;          // เว็บที่เปิดทีละหน้า: แปลหน้าถัดไปล่วงหน้ากี่หน้า (0 = ปิด)
+  const PAGED_READER_MAX_IMAGES = 4; // ถ้าในหน้ามีรูปมังงะไม่เกินนี้ ถือว่าเป็นโหมดอ่านทีละหน้า
+  const SLOW_MODE_RESET_MS = 120000; // ถ้าไม่เจอ 429 อีกนานเท่านี้ ให้กลับมาใช้จังหวะปกติ (เดิมช้าค้างจนปิดหน้า)
   const MAX_UPLOAD_WIDTH = 1000;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
@@ -153,7 +156,7 @@
   // ย่อรูป + แปลงเป็น JPEG (ได้ทั้ง avif/webp ที่ Gemini ไม่รับ) ถ้าทำไม่ได้ก็ส่งไฟล์เดิม
   function prepareImage(buf) {
     return new Promise((resolve) => {
-      const sendRaw = () => resolve({ b64: bufferToBase64(buf), mime: '', sample: null });
+      const sendRaw = () => resolve({ b64: bufferToBase64(buf), mime: '', sample: null, w: 0, h: 0 });
       let objUrl;
       try {
         objUrl = URL.createObjectURL(new Blob([buf]));
@@ -179,7 +182,7 @@
               /* ไม่มีสีพื้นก็ใช้สีขาวแทน */
             }
             URL.revokeObjectURL(objUrl);
-            resolve({ b64: dataUrl.split(',')[1], mime: 'image/jpeg', sample });
+            resolve({ b64: dataUrl.split(',')[1], mime: 'image/jpeg', sample, w, h });
           } catch (e) {
             URL.revokeObjectURL(objUrl);
             sendRaw();
@@ -204,7 +207,7 @@
       const p = downloadImage(src).then(prepareImage);
       p.catch(() => prepCache.delete(src));
       prepCache.set(src, p);
-      if (prepCache.size > 6) prepCache.delete(prepCache.keys().next().value);
+      if (prepCache.size > 16) prepCache.delete(prepCache.keys().next().value);
     }
     return prepCache.get(src);
   }
@@ -223,6 +226,7 @@
       payload.image_b64 = main.b64;
       payload.image_mime = main.mime;
       sample = main.sample || null;
+      if (!USE_PREV_IMAGE) prepCache.delete(src); // ใช้แล้ว ไม่ต้องเก็บ (ประหยัดแรม)
     } catch (e) {
       console.warn('Translator: โหลดรูปผ่านเบราว์เซอร์ไม่ได้ ให้เซิร์ฟเวอร์ลองโหลดเอง', e);
       return { payload, sample };
@@ -245,6 +249,7 @@
     const body = JSON.stringify(payload);
     let status;
     let text;
+    let headersText = '';
     if (gmXhr) {
       const res = await gmRequest({
         method: 'POST',
@@ -255,6 +260,7 @@
       });
       status = res.status;
       text = res.responseText;
+      headersText = res.responseHeaders || '';
     } else {
       const res = await fetch(API_URL, {
         method: 'POST',
@@ -264,6 +270,8 @@
       status = res.status;
       text = await res.text();
     }
+    const tm = /server-timing:\s*([^\r\n]*)/i.exec(headersText);
+    if (tm) console.log('Translator server-timing:', tm[1]);
     if (status < 200 || status >= 300) {
       let detail = '';
       try {
@@ -282,8 +290,12 @@
   // เว้นจังหวะคำขอทั้งหมด (รวมที่ retry) ให้ไม่ถี่เกินโควต้าต่อนาที
   let nextSlot = 0;
   let intervalMs = FAST_INTERVAL_MS;
+  let lastQuotaAt = 0;
   async function rateGate() {
     const now = Date.now();
+    if (intervalMs !== FAST_INTERVAL_MS && now - lastQuotaAt > SLOW_MODE_RESET_MS) {
+      intervalMs = FAST_INTERVAL_MS; // โควต้าน่าจะรีเซ็ตแล้ว กลับมาเร็วเหมือนเดิม
+    }
     const wait = Math.max(0, nextSlot - now);
     nextSlot = Math.max(now, nextSlot) + intervalMs;
     if (wait) await sleep(wait);
@@ -298,7 +310,10 @@
         return await callApi(payload);
       } catch (e) {
         const quota = e.status === 429;
-        if (quota) intervalMs = SLOW_INTERVAL_MS; // เจอโควต้าเต็มแล้ว ชะลอจังหวะที่เหลือ
+        if (quota) {
+          intervalMs = SLOW_INTERVAL_MS; // เจอโควต้าเต็มแล้ว ชะลอจังหวะชั่วคราว
+          lastQuotaAt = Date.now();
+        }
         const daily = quota && /รายวัน/.test(e.message);
         const retriable =
           !daily && (e.status === undefined || quota || [502, 503, 504].includes(e.status));
@@ -340,9 +355,11 @@
     }
   }
 
-  function enqueue(task, img) {
+  function enqueue(task, img, holder) {
     return new Promise((resolve, reject) => {
-      queue.push({ task, img, resolve, reject });
+      const job = { task, img, resolve, reject };
+      if (holder) holder.job = job;
+      queue.push(job);
       pump();
     });
   }
@@ -447,12 +464,17 @@
   function scanMangaImages() {
     const imgs = Array.from(document.querySelectorAll('img'));
     imgs.forEach((img) => {
-      if (processedImages.has(img) || pendingImages.has(img)) return;
+      if (processedImages.has(img)) {
+        if (!srcChanged(img)) return;
+        resetForNewSrc(img); // เว็บสลับรูปในแท็ก img เดิม (โหมดอ่านทีละหน้า)
+      } else if (pendingImages.has(img)) {
+        return;
+      }
       const checkAndObserve = () => {
         if (processedImages.has(img)) return;
         if (img.naturalWidth >= 400 && img.naturalHeight >= 300) {
           processedImages.add(img);
-          mangaImagesList.push(img);
+          if (!mangaImagesList.includes(img)) mangaImagesList.push(img);
           observer.observe(img);
         }
       };
@@ -567,6 +589,155 @@
     });
   }
 
+
+  // ---------- แกนการแปล (ใช้ร่วมกันระหว่างรูปที่กำลังอ่านกับรูปที่แปลล่วงหน้า) ----------
+
+  const translatedSrc = new WeakMap(); // img -> src ที่แปลอยู่ (ไว้จับเวลาเว็บสลับรูป)
+  const inflight = new Map(); // src -> { promise, job } กันแปลรูปเดียวกันซ้ำ
+
+  function srcChanged(img) {
+    const was = translatedSrc.get(img);
+    const cur = img.currentSrc || img.src;
+    return !!(was && cur && !cur.startsWith('data:') && cur !== was && img.complete);
+  }
+
+  function resetForNewSrc(img) {
+    const w = img.parentNode;
+    if (w && w.dataset && w.dataset.mtcWrap === '1') {
+      Array.from(w.children).forEach((c) => {
+        if (c !== img) c.remove(); // ล้างคำแปล/ป้ายของรูปเก่า
+      });
+    }
+    processedImages.delete(img);
+    pendingImages.delete(img);
+    translatedSrc.delete(img);
+  }
+
+  async function fetchTranslation(src, prevSrc, onWait) {
+    const t0 = performance.now();
+    const built = await buildPayload(src, prevSrc);
+    const t1 = performance.now();
+    const data = await callApiWithRetry(built.payload, onWait);
+    console.log(
+      `Translator timing: prep ${Math.round(t1 - t0)}ms, api ${Math.round(performance.now() - t1)}ms ` +
+        `(payload ~${Math.round(((built.payload.image_b64 || '').length * 0.75) / 1024)}KB)`
+    );
+    const sample = built.sample;
+    const bubbles = (data.bubbles || []).map((b) => {
+      const c = sample ? sampleBox(sample, b.box_2d) : null;
+      return { box_2d: b.box_2d, thai_text: b.thai_text, bg: c && c.bg, fg: c && c.fg };
+    });
+    const slim = { bubbles };
+    cacheSet(src, slim);
+    return slim;
+  }
+
+  function getTranslation(src, prevSrc, img, onWait) {
+    const hit = cacheGet(src);
+    if (hit) return Promise.resolve(hit);
+    const ex = inflight.get(src);
+    if (ex) {
+      if (img && ex.job) ex.job.img = img; // ผู้อ่านมาถึงรูปนี้แล้ว ให้คิวจัดลำดับตามตำแหน่งจริง
+      return ex.promise;
+    }
+    const entry = {};
+    entry.promise = enqueue(() => fetchTranslation(src, prevSrc, onWait), img, entry).finally(() =>
+      inflight.delete(src)
+    );
+    inflight.set(src, entry);
+    return entry.promise;
+  }
+
+  // ---------- แปลหน้าถัดไปล่วงหน้า (เว็บที่เปิดทีละหน้า รูปถัดไปยังไม่อยู่ในหน้า) ----------
+
+  const prefetchedKeys = new Set();
+  const farAway = { getBoundingClientRect: () => ({ top: 1e5, bottom: 1e5 }) }; // คิวทีหลังรูปที่กำลังอ่านเสมอ
+
+  function hostOf(u) {
+    try {
+      return new URL(u, location.href).hostname;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  // เดารูปถัดไปจากเลขท้ายชื่อไฟล์ เช่น .../001.jpg -> 002.jpg, 003.jpg
+  function guessNextUrls(src, n) {
+    const m = /^(.*?)(\d+)(\.[a-zA-Z0-9]{2,5})(\?.*)?$/.exec(src);
+    if (!m) return [];
+    const [, pre, num, ext, q = ''] = m;
+    const out = [];
+    for (let i = 1; i <= n; i++) {
+      out.push(pre + String(parseInt(num, 10) + i).padStart(num.length, '0') + ext + q);
+    }
+    return out;
+  }
+
+  function findNextHref() {
+    const rel = document.querySelector('link[rel="next"], a[rel="next"]');
+    if (rel && rel.href) return rel.href;
+    const re = /^(next|next page|next chapter|ถัดไป|ตอนต่อไป|ต่อไป|›|»|>|→)$/i;
+    const links = document.querySelectorAll('a[href]');
+    for (let i = 0; i < links.length; i++) {
+      const a = links[i];
+      const t = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim();
+      if (t && t.length <= 20 && re.test(t) && a.href && !a.href.startsWith('javascript:')) return a.href;
+    }
+    return null;
+  }
+
+  async function imagesFromPage(url) {
+    const res = await gmRequest({ method: 'GET', url, responseType: 'text', headers: { Referer: location.href } });
+    if (res.status !== 200 || !res.responseText) return [];
+    const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
+    const out = [];
+    doc.querySelectorAll('img').forEach((im) => {
+      const u =
+        im.getAttribute('data-src') ||
+        im.getAttribute('data-lazy-src') ||
+        im.getAttribute('data-original') ||
+        im.getAttribute('src');
+      if (!u || u.startsWith('data:')) return;
+      try {
+        out.push(new URL(u.trim(), url).href);
+      } catch (e) {
+        /* ข้าม */
+      }
+    });
+    return out;
+  }
+
+  function prefetchTranslate(src) {
+    if (!gmXhr || cacheGet(src) || inflight.has(src)) return;
+    getPrepared(src)
+      .then((p) => {
+        // โหลดไม่ได้/ถอดรหัสไม่ได้/เล็กเกินไป (ไอคอน โฆษณา) -> ไม่แปล ไม่เสียโควต้า
+        if (!p.w || p.w < 400 || p.h < 300) return null;
+        return getTranslation(src, null, farAway);
+      })
+      .catch(() => {});
+  }
+
+  async function prefetchAhead(src) {
+    if (!gmXhr || !PREFETCH_PAGES || prefetchedKeys.has(src)) return;
+    prefetchedKeys.add(src);
+    try {
+      guessNextUrls(src, PREFETCH_PAGES).forEach(prefetchTranslate);
+      const href = findNextHref();
+      if (href && !prefetchedKeys.has(href)) {
+        prefetchedKeys.add(href);
+        const hosts = new Set(mangaImagesList.map((i) => hostOf(i.currentSrc || i.src)));
+        const urls = await imagesFromPage(href);
+        urls
+          .filter((u) => hosts.has(hostOf(u)))
+          .slice(0, PREFETCH_PAGES)
+          .forEach(prefetchTranslate);
+      }
+    } catch (e) {
+      /* เป็นแค่ตัวช่วย ล้มเหลวได้ */
+    }
+  }
+
   async function translateImage(img) {
     const src = img.currentSrc || img.src;
     if (!src || src.startsWith('data:')) return;
@@ -576,13 +747,21 @@
     const prevImg = idx > 0 ? mangaImagesList[idx - 1] : null;
     const prevSrc = prevImg ? prevImg.currentSrc || prevImg.src : null;
 
-    const wrapper = document.createElement('div');
-    wrapper.style.position = 'relative';
-    wrapper.style.display = 'inline-block';
-    wrapper.style.verticalAlign = 'top';
-    wrapper.style.width = img.style.width || '100%';
-    img.parentNode.insertBefore(wrapper, img);
-    wrapper.appendChild(img);
+    let wrapper = img.parentNode && img.parentNode.dataset && img.parentNode.dataset.mtcWrap === '1' ? img.parentNode : null;
+    if (!wrapper) {
+      wrapper = document.createElement('div');
+      wrapper.dataset.mtcWrap = '1';
+      wrapper.style.position = 'relative';
+      wrapper.style.display = 'inline-block';
+      wrapper.style.verticalAlign = 'top';
+      wrapper.style.width = img.style.width || '100%';
+      img.parentNode.insertBefore(wrapper, img);
+      wrapper.appendChild(img);
+    }
+    translatedSrc.set(img, src);
+
+    // โหมดอ่านทีละหน้า (มีรูปมังงะในหน้าไม่กี่รูป) -> แปลหน้าถัดไปรอไว้ล่วงหน้า
+    if (mangaImagesList.length <= PAGED_READER_MAX_IMAGES) prefetchAhead(src);
 
     // เคยแปลรูปนี้แล้ว -> แสดงทันที ไม่ต้องเรียกเซิร์ฟเวอร์
     const cached = cacheGet(src);
@@ -590,6 +769,9 @@
       renderBubbles(wrapper, cached, img);
       return;
     }
+
+    // เริ่มโหลด+ย่อรูปทันที ระหว่างรอคิว (ไม่ต้องรอให้ได้คิวก่อนค่อยโหลด)
+    if (gmXhr) getPrepared(src).catch(() => {});
 
     const badge = document.createElement('div');
     Object.assign(badge.style, {
@@ -612,20 +794,10 @@
       badge.style.background = 'rgba(0,0,0,0.75)';
       badge.onclick = null;
       try {
-        const { data, sample } = await enqueue(async () => {
-          const built = await buildPayload(src, prevSrc);
-          const result = await callApiWithRetry(built.payload, (m) => {
-            badge.innerText = m;
-          });
-          return { data: result, sample: built.sample };
-        }, img);
-
-        const bubbles = (data.bubbles || []).map((b) => {
-          const c = sample ? sampleBox(sample, b.box_2d) : null;
-          return { box_2d: b.box_2d, thai_text: b.thai_text, bg: c && c.bg, fg: c && c.fg };
+        const slim = await getTranslation(src, prevSrc, img, (m) => {
+          badge.innerText = m;
         });
-        const slim = { bubbles };
-        cacheSet(src, slim);
+        if (translatedSrc.get(img) !== src) return; // เว็บสลับไปรูปอื่นแล้ว ทิ้งผลเก่า
         renderBubbles(wrapper, slim, img);
         badge.remove();
       } catch (err) {
