@@ -16,6 +16,7 @@
   // ลิงก์จาก Render ของคุณ
   const API_BASE = 'https://translator-o53c.onrender.com';
   const API_URL = API_BASE + '/translate';
+  const API_STREAM_URL = API_BASE + '/translate_stream'; // ทยอยส่งบับเบิลกลับมาทีละกรอบ
 
   const MAX_CONCURRENT = 4;          // แปลพร้อมกันได้กี่รูป
   const FAST_INTERVAL_MS = 1200;     // เว้นระยะระหว่างคำขอตามปกติ
@@ -287,6 +288,117 @@
     return JSON.parse(text);
   }
 
+
+  // ---------- เรียก API แบบสตรีม (ได้บับเบิลทีละกรอบ) ----------
+
+  let streamSupported = true; // ถ้าเซิร์ฟเวอร์ยังไม่มี /translate_stream จะถอยกลับไปใช้แบบเดิมเอง
+
+  function httpError(status, text) {
+    let detail = '';
+    try {
+      const d = JSON.parse(text).detail;
+      detail = typeof d === 'string' ? d : JSON.stringify(d);
+    } catch (e) {
+      /* ไม่ใช่ JSON */
+    }
+    const err = new Error(detail || `HTTP ${status}`);
+    err.status = status;
+    return err;
+  }
+
+  // h = { reset(), bubble(b) } ; ถ้าแปลไม่ครบจะ throw เพื่อให้ callApiWithRetry ลองใหม่ (reset จะล้างของเก่า)
+  async function callApiStream(payload, h) {
+    if (!streamSupported) {
+      const data = await callApi(payload);
+      h.reset();
+      (data.bubbles || []).forEach((b) => h.bubble(b));
+      return;
+    }
+    h.reset();
+    const body = JSON.stringify(payload);
+    let pos = 0;
+    let done = false;
+    let streamErr = null;
+
+    // อ่านทีละบรรทัด (NDJSON) เฉพาะบรรทัดที่จบด้วย \n แล้ว
+    const feed = (text) => {
+      if (!text) return;
+      let nl;
+      while ((nl = text.indexOf('\n', pos)) >= 0) {
+        const line = text.slice(pos, nl).trim();
+        pos = nl + 1;
+        if (!line) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch (e) {
+          continue;
+        }
+        if (ev.t === 'bubble' && ev.b) h.bubble(ev.b);
+        else if (ev.t === 'done') {
+          done = true;
+          if (ev.first_ms != null || ev.total_ms != null) {
+            console.log(`Translator stream: บับเบิลแรก ${ev.first_ms}ms, ครบ ${ev.total_ms}ms (server)`);
+          }
+        } else if (ev.t === 'error') {
+          streamErr = new Error(ev.detail || 'เกิดข้อผิดพลาด');
+          streamErr.status = ev.status;
+        }
+      }
+    };
+
+    let status;
+    let finalText = '';
+    if (gmXhr) {
+      const res = await gmRequest({
+        method: 'POST',
+        url: API_STREAM_URL,
+        data: body,
+        headers: { 'Content-Type': 'application/json' },
+        responseType: 'text',
+        onprogress: (r) => {
+          try {
+            feed(r && r.responseText);
+          } catch (e) {
+            /* ข้าม แล้วไปอ่านตอนจบ */
+          }
+        },
+      });
+      status = res.status;
+      finalText = res.responseText || '';
+      if (status >= 200 && status < 300) feed(finalText);
+    } else {
+      const res = await fetch(API_STREAM_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+      status = res.status;
+      if (status >= 200 && status < 300 && res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let acc = '';
+        for (;;) {
+          const { value, done: fin } = await reader.read();
+          if (fin) break;
+          acc += dec.decode(value, { stream: true });
+          feed(acc);
+        }
+      } else {
+        finalText = await res.text();
+        if (status >= 200 && status < 300) feed(finalText);
+      }
+    }
+
+    if (status === 404 || status === 405) {
+      streamSupported = false; // เซิร์ฟเวอร์ยังเป็นเวอร์ชันเก่า
+      return callApiStream(payload, h);
+    }
+    if (status < 200 || status >= 300) throw httpError(status, finalText);
+    if (streamErr) throw streamErr;
+    if (!done) throw new Error('การเชื่อมต่อขาดระหว่างแปล');
+  }
+
   // เว้นจังหวะคำขอทั้งหมด (รวมที่ retry) ให้ไม่ถี่เกินโควต้าต่อนาที
   let nextSlot = 0;
   let intervalMs = FAST_INTERVAL_MS;
@@ -303,11 +415,11 @@
 
   // ลองใหม่เมื่อเซิร์ฟเวอร์เพิ่งตื่น/ไม่ว่าง (502/503/504), เน็ตสะดุด หรือโควต้าต่อนาทีเต็ม (429)
   // โควต้ารายวันหมดจะไม่ลองซ้ำ เพราะรอไปก็ไม่หาย
-  async function callApiWithRetry(payload, onWait) {
+  async function callApiWithRetry(payload, onWait, caller = callApi) {
     for (let i = 0; ; i++) {
       await rateGate();
       try {
-        return await callApi(payload);
+        return await caller(payload);
       } catch (e) {
         const quota = e.status === 429;
         if (quota) {
@@ -510,6 +622,10 @@
     resizeTimer = setTimeout(() => renderedBoxes.forEach((m) => fitFont(m.box, m.inner)), 250);
   });
 
+  function clearBoxes(wrapper) {
+    wrapper.querySelectorAll('[data-mtc-box="1"]').forEach((b) => b.remove());
+  }
+
   function renderBubbles(wrapper, data, img) {
     const W = wrapper.clientWidth || img.clientWidth;
     const H = wrapper.clientHeight || img.clientHeight;
@@ -537,6 +653,7 @@
       const hPx = ((bottom - top) / 100) * H;
 
       const box = document.createElement('div');
+      box.dataset.mtcBox = '1';
       const inner = document.createElement('span');
       inner.textContent = b.thai_text;
       Object.assign(inner.style, { display: 'block', maxWidth: '100%' });
@@ -613,38 +730,62 @@
     translatedSrc.delete(img);
   }
 
-  async function fetchTranslation(src, prevSrc, onWait) {
+  async function fetchTranslation(src, prevSrc, onWait, emit) {
     const t0 = performance.now();
     const built = await buildPayload(src, prevSrc);
     const t1 = performance.now();
-    const data = await callApiWithRetry(built.payload, onWait);
-    console.log(
-      `Translator timing: prep ${Math.round(t1 - t0)}ms, api ${Math.round(performance.now() - t1)}ms ` +
-        `(payload ~${Math.round(((built.payload.image_b64 || '').length * 0.75) / 1024)}KB)`
-    );
     const sample = built.sample;
-    const bubbles = (data.bubbles || []).map((b) => {
-      const c = sample ? sampleBox(sample, b.box_2d) : null;
-      return { box_2d: b.box_2d, thai_text: b.thai_text, bg: c && c.bg, fg: c && c.fg };
-    });
-    const slim = { bubbles };
+    let list = [];
+    let tFirst = 0;
+    await callApiWithRetry(built.payload, onWait, (p) =>
+      callApiStream(p, {
+        reset: () => {
+          list = [];
+          tFirst = 0;
+          emit(null); // ล้างของรอบก่อน (กรณีลองใหม่)
+        },
+        bubble: (b) => {
+          if (!tFirst) tFirst = performance.now();
+          const c = sample ? sampleBox(sample, b.box_2d) : null;
+          const sb = { box_2d: b.box_2d, thai_text: b.thai_text, bg: c && c.bg, fg: c && c.fg };
+          list.push(sb);
+          emit(sb);
+        },
+      })
+    );
+    const t2 = performance.now();
+    console.log(
+      `Translator timing: prep ${Math.round(t1 - t0)}ms, บับเบิลแรก ${tFirst ? Math.round(tFirst - t1) : '-'}ms, ` +
+        `ครบ ${Math.round(t2 - t1)}ms (payload ~${Math.round(((built.payload.image_b64 || '').length * 0.75) / 1024)}KB)`
+    );
+    const slim = { bubbles: list };
     cacheSet(src, slim);
     return slim;
   }
 
-  function getTranslation(src, prevSrc, img, onWait) {
+  // onBubble(b) ถูกเรียกทีละกรอบ (ผู้ที่มาทีหลังจะได้กรอบที่มาก่อนหน้าแล้วเล่นซ้ำให้) ; onBubble(null) = ล้างของเก่า
+  function getTranslation(src, prevSrc, img, onWait, onBubble) {
     const hit = cacheGet(src);
     if (hit) return Promise.resolve(hit);
-    const ex = inflight.get(src);
-    if (ex) {
-      if (img && ex.job) ex.job.img = img; // ผู้อ่านมาถึงรูปนี้แล้ว ให้คิวจัดลำดับตามตำแหน่งจริง
-      return ex.promise;
+    let entry = inflight.get(src);
+    if (entry) {
+      if (img && entry.job) entry.job.img = img; // ผู้อ่านมาถึงรูปนี้แล้ว ให้คิวจัดลำดับตามตำแหน่งจริง
+    } else {
+      entry = { listeners: [], emitted: [] };
+      const emit = (b) => {
+        if (b === null) entry.emitted = [];
+        else entry.emitted.push(b);
+        entry.listeners.forEach((f) => f(b));
+      };
+      entry.promise = enqueue(() => fetchTranslation(src, prevSrc, onWait, emit), img, entry).finally(() =>
+        inflight.delete(src)
+      );
+      inflight.set(src, entry);
     }
-    const entry = {};
-    entry.promise = enqueue(() => fetchTranslation(src, prevSrc, onWait), img, entry).finally(() =>
-      inflight.delete(src)
-    );
-    inflight.set(src, entry);
+    if (onBubble) {
+      entry.emitted.forEach((b) => onBubble(b));
+      entry.listeners.push(onBubble);
+    }
     return entry.promise;
   }
 
@@ -791,14 +932,33 @@
 
     const run = async () => {
       badge.innerText = 'กำลังแปล...';
+      clearBoxes(wrapper);
       badge.style.background = 'rgba(0,0,0,0.75)';
       badge.onclick = null;
       try {
-        const slim = await getTranslation(src, prevSrc, img, (m) => {
-          badge.innerText = m;
-        });
+        let rendered = 0;
+        const slim = await getTranslation(
+          src,
+          prevSrc,
+          img,
+          (m) => {
+            badge.innerText = m;
+          },
+          (b) => {
+            if (translatedSrc.get(img) !== src) return;
+            if (b === null) {
+              clearBoxes(wrapper); // รอบใหม่/ลองใหม่ -> ล้างกรอบที่ค้างจากรอบก่อน
+              rendered = 0;
+              return;
+            }
+            renderBubbles(wrapper, { bubbles: [b] }, img);
+            rendered++;
+            badge.innerText = `กำลังแปล... (แล้ว ${rendered} กรอบ)`;
+          }
+        );
         if (translatedSrc.get(img) !== src) return; // เว็บสลับไปรูปอื่นแล้ว ทิ้งผลเก่า
-        renderBubbles(wrapper, slim, img);
+        const rest = (slim.bubbles || []).slice(rendered); // กรอบที่ยังไม่ได้วาด (เช่น มาจากแคช)
+        if (rest.length) renderBubbles(wrapper, { bubbles: rest }, img);
         badge.remove();
       } catch (err) {
         const reason = String((err && err.message) || err).slice(0, 90);

@@ -11,7 +11,8 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
 from google import genai
@@ -190,8 +191,8 @@ def short_name(model: str) -> str:
     return model.replace("gemini-", "")
 
 
-async def call_gemini(contents):
-    """เรียก Gemini แบบ async
+async def _call_with_fallback(invoke):
+    """เรียก Gemini แบบ async (invoke(model, config) คือวิธีเรียกจริง ใช้ร่วมกันทั้งแบบปกติและสตรีม)
     - 404 (โมเดลใช้ไม่ได้) -> ข้ามไปรุ่นถัดไป
     - 429 (โควต้าเต็ม; นับแยกตามโมเดล) -> พักรุ่นนั้นไว้แล้วข้ามไปรุ่นถัดไป
     - 500/503 (Gemini ไม่ว่าง) -> ลองซ้ำครั้งเดียวแล้วข้ามไปรุ่นถัดไป
@@ -228,13 +229,9 @@ async def call_gemini(contents):
                         cfg["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
                 else:
                     cfg["temperature"] = 0.25
-                response = await client.aio.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(**cfg),
-                )
+                result = await invoke(model, types.GenerateContentConfig(**cfg))
                 working_model = model
-                return response
+                return result
             except genai_errors.APIError as e:
                 code = getattr(e, "code", None)
                 raw = str(e)
@@ -281,6 +278,92 @@ async def call_gemini(contents):
     )
 
 
+async def call_gemini(contents):
+    async def invoke(model, config):
+        return await client.aio.models.generate_content(model=model, contents=contents, config=config)
+
+    return await _call_with_fallback(invoke)
+
+
+async def call_gemini_stream(contents):
+    """เปิดสตรีมและรอ chunk แรกก่อน: error ช่วงต้น (404/429/503) จะถูกจัดการ/สลับรุ่นเหมือนเดิม
+    คืน (ตัววนอ่าน chunk ที่เหลือ, chunk แรก)"""
+
+    async def invoke(model, config):
+        stream = await client.aio.models.generate_content_stream(model=model, contents=contents, config=config)
+        it = stream.__aiter__()
+        try:
+            first = await it.__anext__()
+        except StopAsyncIteration:
+            first = None
+        return it, first
+
+    return await _call_with_fallback(invoke)
+
+
+class BubbleStreamParser:
+    """ดึงบับเบิลที่ 'ครบแล้ว' ออกจาก JSON ที่ Gemini ทยอยส่งมา (ทีละ chunk)
+    มองหา array ของ "bubbles" แล้วนับปีกกาให้ครบทีละก้อน โดยไม่สนใจปีกกาที่อยู่ในสตริง"""
+
+    def __init__(self):
+        self.buf = ""
+        self.scan = 0
+        self.in_array = False
+        self.finished = False
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+        self.start = None
+
+    def feed(self, chunk: str) -> list:
+        out = []
+        if self.finished:
+            return out
+        self.buf += chunk
+        if not self.in_array:
+            k = self.buf.find('"bubbles"')
+            if k < 0:
+                return out
+            a = self.buf.find("[", k)
+            if a < 0:
+                return out
+            self.in_array = True
+            self.scan = a + 1
+        buf = self.buf
+        i = self.scan
+        n = len(buf)
+        while i < n:
+            ch = buf[i]
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+            elif ch == '"':
+                self.in_str = True
+            elif ch == "{":
+                if self.depth == 0:
+                    self.start = i
+                self.depth += 1
+            elif ch == "}":
+                self.depth -= 1
+                if self.depth == 0 and self.start is not None:
+                    try:
+                        out.append(json.loads(buf[self.start : i + 1]))
+                    except Exception:
+                        pass
+                    self.start = None
+            elif ch == "]" and self.depth == 0:
+                self.finished = True
+                i += 1
+                break
+            i += 1
+        self.scan = i
+        return out
+
+
 @app.api_route("/", methods=["GET", "HEAD"])
 async def health():
     # ใช้ปลุกเซิร์ฟเวอร์ Render ที่หลับอยู่ + เช็กว่าตั้งค่า key แล้วหรือยัง
@@ -295,10 +378,9 @@ async def health():
     }
 
 
-# รับ POST / ด้วย เผื่อ API_URL ใน userscript ลืมใส่ /translate ต่อท้าย
-@app.post("/", response_model=PageTranslation, include_in_schema=False)
-@app.post("/translate", response_model=PageTranslation)
-async def translate_manhwa_page(req: TranslateRequest):
+async def prepare_translation(req: TranslateRequest) -> dict:
+    """โหลดรูป + เช็กแคช + สร้าง prompt (ใช้ร่วมกันทั้ง /translate และ /translate_stream)"""
+    t_start = time.perf_counter()
     if client is None:
         raise HTTPException(status_code=500, detail="เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Render")
 
@@ -309,6 +391,7 @@ async def translate_manhwa_page(req: TranslateRequest):
             http_client, req.prev_image_url, req.prev_image_b64, req.prev_image_mime, req.referer, False
         )
 
+    t_img = time.perf_counter()
     img_bytes, mime_type = main
     if mime_type not in SUPPORTED_MIMES:
         raise HTTPException(status_code=415, detail=f"Gemini ไม่รองรับไฟล์รูปชนิด {mime_type}")
@@ -321,7 +404,7 @@ async def translate_manhwa_page(req: TranslateRequest):
     cached = RESULT_CACHE.get(cache_key)
     if cached:
         RESULT_CACHE.move_to_end(cache_key)
-        return PageTranslation.model_validate_json(cached)
+        return {"cached": PageTranslation.model_validate_json(cached), "cache_key": cache_key}
 
     # 2. โหลดความจำของเรื่องนี้
     mem = load_memory(req.series_id)
@@ -360,24 +443,34 @@ async def translate_manhwa_page(req: TranslateRequest):
     contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
     contents.append(prompt)
 
-    response = await call_gemini(contents)
+    return {
+        "cached": None,
+        "cache_key": cache_key,
+        "contents": contents,
+        "t_start": t_start,
+        "t_img": t_img,
+        "img_kb": len(img_bytes) // 1024,
+    }
 
-    text = response.text
+
+def parse_gemini_text(text: Optional[str]) -> PageTranslation:
     if not text:
         raise HTTPException(status_code=502, detail="Gemini ไม่ส่งคำตอบกลับมา (อาจถูกบล็อกโดยตัวกรองเนื้อหา)")
     try:
-        result = PageTranslation.model_validate_json(text)
+        return PageTranslation.model_validate_json(text)
     except ValidationError:
         raise HTTPException(status_code=502, detail="Gemini ตอบกลับในรูปแบบที่อ่านไม่ได้ ลองใหม่อีกครั้ง")
 
+
+async def finalize_translation(series_id: str, cache_key: str, result: PageTranslation):
     RESULT_CACHE[cache_key] = result.model_dump_json()
     while len(RESULT_CACHE) > RESULT_CACHE_MAX:
         RESULT_CACHE.popitem(last=False)
 
-    # 4. อัปเดตความจำของเรื่องนี้ลงไฟล์ JSON (ล็อกกันหลายคำขอเขียนทับกัน)
+    # อัปเดตความจำของเรื่องนี้ลงไฟล์ JSON (ล็อกกันหลายคำขอเขียนทับกัน)
     try:
         async with memory_lock:
-            mem = load_memory(req.series_id)
+            mem = load_memory(series_id)
             if result.detected_genre and mem["genre"] == "Unknown":
                 mem["genre"] = result.detected_genre
 
@@ -389,9 +482,111 @@ async def translate_manhwa_page(req: TranslateRequest):
                 mem["recent_dialogues"].append(f"[{b.speaker_desc}]: {b.thai_text}")
             mem["recent_dialogues"] = mem["recent_dialogues"][-20:]  # เก็บแค่ 20 บรรทัดล่าสุด
 
-            save_memory(req.series_id, mem)
+            save_memory(series_id, mem)
     except Exception as e:
         # เซฟความจำพลาดไม่ควรทำให้คำแปลที่ได้มาแล้วหายไป
         print(f"memory save failed: {e}")
 
+
+# รับ POST / ด้วย เผื่อ API_URL ใน userscript ลืมใส่ /translate ต่อท้าย
+@app.post("/", response_model=PageTranslation, include_in_schema=False)
+@app.post("/translate", response_model=PageTranslation)
+async def translate_manhwa_page(req: TranslateRequest, response: Response):
+    prep = await prepare_translation(req)
+    if prep["cached"] is not None:
+        response.headers["Server-Timing"] = "cache;dur=0"
+        return prep["cached"]
+
+    t_gem0 = time.perf_counter()
+    gem = await call_gemini(prep["contents"])
+    t_gem1 = time.perf_counter()
+    timing = (
+        f"img;dur={(prep['t_img'] - prep['t_start']) * 1000:.0f}, "
+        f"gemini;dur={(t_gem1 - t_gem0) * 1000:.0f}"
+    )
+    response.headers["Server-Timing"] = timing
+    print(f"[timing] {timing} model={working_model} in={prep['img_kb']}KB")
+
+    result = parse_gemini_text(gem.text)
+    await finalize_translation(req.series_id, prep["cache_key"], result)
     return result
+
+
+STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+def ndjson(obj: dict) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+@app.post("/translate_stream")
+async def translate_stream(req: TranslateRequest):
+    """สตรีมบับเบิลกลับทีละก้อน (NDJSON: bubble ... done | error)
+    error ก่อนเริ่มสตรีมคืน HTTP status ปกติ (userscript จะ retry ตามเดิม) ส่วน error กลางทางส่งเป็นบรรทัด error"""
+    prep = await prepare_translation(req)
+
+    if prep["cached"] is not None:
+        cached = prep["cached"]
+
+        async def cached_stream():
+            for b in cached.bubbles:
+                yield ndjson({"t": "bubble", "b": b.model_dump()})
+            yield ndjson({"t": "done", "cache": True})
+
+        return StreamingResponse(cached_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
+
+    t_gem0 = time.perf_counter()
+    it, first = await call_gemini_stream(prep["contents"])
+    model_used = working_model
+
+    async def event_stream():
+        parser = BubbleStreamParser()
+        parts = []
+        t_first = None
+        try:
+
+            async def chunks():
+                if first is not None:
+                    yield first
+                async for c in it:
+                    yield c
+
+            async for chunk in chunks():
+                try:
+                    piece = chunk.text or ""
+                except Exception:
+                    piece = ""
+                if not piece:
+                    continue
+                parts.append(piece)
+                for raw in parser.feed(piece):
+                    try:
+                        b = SpeechBubble.model_validate(raw)
+                    except ValidationError:
+                        continue
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    yield ndjson({"t": "bubble", "b": b.model_dump()})
+
+            result = parse_gemini_text("".join(parts))
+            await finalize_translation(req.series_id, prep["cache_key"], result)
+        except HTTPException as e:
+            yield ndjson({"t": "error", "status": e.status_code, "detail": str(e.detail)})
+            return
+        except genai_errors.APIError as e:
+            code = getattr(e, "code", None)
+            status = 429 if code == 429 else 503 if code in (500, 503) else 502
+            yield ndjson({"t": "error", "status": status, "detail": f"Gemini ขัดข้องระหว่างสตรีม ({code})"})
+            return
+        except Exception as e:
+            yield ndjson({"t": "error", "status": 502, "detail": f"สตรีมขัดข้อง ({type(e).__name__})"})
+            return
+
+        t_end = time.perf_counter()
+        first_ms = int((t_first - t_gem0) * 1000) if t_first else None
+        total_ms = int((t_end - t_gem0) * 1000)
+        img_ms = int((prep["t_img"] - prep["t_start"]) * 1000)
+        print(f"[timing] stream img={img_ms}ms first_bubble={first_ms}ms total={total_ms}ms model={model_used} in={prep['img_kb']}KB")
+        yield ndjson({"t": "done", "first_ms": first_ms, "total_ms": total_ms, "img_ms": img_ms})
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
