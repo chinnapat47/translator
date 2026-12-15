@@ -29,7 +29,7 @@
   const MAX_UPLOAD_WIDTH = 1000;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
-  const CACHE_PREFIX = 'mtc1:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
+  const CACHE_PREFIX = 'mtc2:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
 
   let isEnabled = false;
   const processedImages = new WeakSet();
@@ -622,8 +622,57 @@
     resizeTimer = setTimeout(() => renderedBoxes.forEach((m) => fitFont(m.box, m.inner)), 250);
   });
 
+  const rectsByWrapper = new WeakMap(); // wrapper -> กรอบที่วาดอยู่ (ไว้กันกรอบคำแปลทับกัน)
+
   function clearBoxes(wrapper) {
     wrapper.querySelectorAll('[data-mtc-box="1"]').forEach((b) => b.remove());
+    rectsByWrapper.delete(wrapper);
+  }
+
+  // ถ้ากรอบทับกัน ให้แบ่งตรงกลางส่วนที่ทับ (บน/ล่าง หรือ ซ้าย/ขวา แล้วแต่ทิศที่ทับน้อยกว่า)
+  // กรอบแต่ละอันจะไม่ถูกบีบเหลือน้อยกว่า 45% ของขนาดเดิม และกรอบที่ซ้อนกันเกือบหมดจะไม่แตะ
+  // คืนชุดกรอบที่ถูกปรับ
+  function separateRects(all, fresh, W, H) {
+    const GAP = 0.2; // % เว้นช่องระหว่างกรอบ
+    const KEEP = 0.45;
+    const changed = new Set();
+    fresh.forEach((e) => {
+      all.forEach((o) => {
+        if (o === e) return;
+        const ox = Math.min(e.r, o.r) - Math.max(e.l, o.l);
+        const oy = Math.min(e.b, o.b) - Math.max(e.t, o.t);
+        if (ox <= 0 || oy <= 0) return;
+        const smaller = Math.min((e.r - e.l) * (e.b - e.t), (o.r - o.l) * (o.b - o.t));
+        if (ox * oy > 0.7 * smaller) return; // ซ้อนกันเกือบหมด (กรอบซ้อนในกรอบ) ไม่แตะ
+        if (oy * H <= ox * W) {
+          const [up, dn] = e.t + e.b <= o.t + o.b ? [e, o] : [o, e];
+          const cut = (Math.max(e.t, o.t) + Math.min(e.b, o.b)) / 2;
+          up.b = Math.min(up.b, Math.max(cut - GAP / 2, up.t + KEEP * up.oh));
+          dn.t = Math.max(dn.t, Math.min(cut + GAP / 2, dn.b - KEEP * dn.oh));
+        } else {
+          const [lf, rt] = e.l + e.r <= o.l + o.r ? [e, o] : [o, e];
+          const cut = (Math.max(e.l, o.l) + Math.min(e.r, o.r)) / 2;
+          lf.r = Math.min(lf.r, Math.max(cut - GAP / 2, lf.l + KEEP * lf.ow));
+          rt.l = Math.max(rt.l, Math.min(cut + GAP / 2, rt.r - KEEP * rt.ow));
+        }
+        changed.add(e);
+        changed.add(o);
+      });
+    });
+    return changed;
+  }
+
+  function applyRect(e, W, H) {
+    const wPx = ((e.r - e.l) / 100) * W;
+    const hPx = ((e.b - e.t) / 100) * H;
+    Object.assign(e.box.style, {
+      top: `${e.t}%`,
+      left: `${e.l}%`,
+      width: `${e.r - e.l}%`,
+      height: `${e.b - e.t}%`,
+      borderRadius: `${Math.round(Math.min(wPx, hPx) * 0.18)}px`,
+      boxShadow: `0 0 2px 1px ${e.bg}`, // กรอบที่ถูกบีบ ลดเงาเบลอไม่ให้ล้ำไปทับข้างเคียง
+    });
   }
 
   function renderBubbles(wrapper, data, img) {
@@ -693,11 +742,19 @@
       });
 
       wrapper.appendChild(box);
-      made.push({ box, inner });
+      made.push({ box, inner, l: left, t: top, r: right, b: bottom, ow: right - left, oh: bottom - top, bg });
     });
 
-    // วัดและปรับฟอนต์หลังใส่ครบทุกกล่อง แล้วค่อยให้ค่อยๆ ปรากฏพร้อมกัน
-    made.forEach((m) => fitFont(m.box, m.inner));
+    // กันกรอบทับกัน (รวมกับกรอบที่วาดไปก่อนหน้าแล้วตอนสตรีม) แล้วค่อยวัดและปรับฟอนต์
+    let list = rectsByWrapper.get(wrapper);
+    if (!list) {
+      list = [];
+      rectsByWrapper.set(wrapper, list);
+    }
+    const changed = separateRects(list.concat(made), made, W, H);
+    changed.forEach((e) => applyRect(e, W, H));
+    list.push(...made);
+    new Set([...made, ...changed]).forEach((m) => fitFont(m.box, m.inner));
     made.forEach((m) => renderedBoxes.push(m));
     requestAnimationFrame(() => {
       made.forEach((m) => {
@@ -724,6 +781,7 @@
       Array.from(w.children).forEach((c) => {
         if (c !== img) c.remove(); // ล้างคำแปล/ป้ายของรูปเก่า
       });
+      rectsByWrapper.delete(w);
     }
     processedImages.delete(img);
     pendingImages.delete(img);
