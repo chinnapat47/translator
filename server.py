@@ -60,9 +60,11 @@ MODEL_CANDIDATES = [
         [
             *_env_models,
             os.environ.get("GEMINI_MODEL"),
+            # ทดลองความเร็ว: log เดิมของ 3.7-flash ช้า ~50 วินาทีกว่าจะได้บับเบิลแรก เลยลอง 3.5 ก่อน
+            # ถ้าอยากกลับไปให้ 3.7 มาก่อน ให้สลับบรรทัดนี้ หรือตั้ง GEMINI_MODEL บน Render
+            "gemini-3.5-flash",
             "gemini-3.7-flash",
             "gemini-3.6-flash",
-            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",  # เร็วและโควต้าแยก ใช้เป็นตัวสำรองสุดท้าย
         ]
     )
@@ -314,17 +316,20 @@ async def call_gemini(contents):
 
 
 async def call_gemini_stream(contents):
-    """เปิดสตรีมและรอ chunk แรกก่อน: error ช่วงต้น (404/429/503) จะถูกจัดการ/สลับรุ่นเหมือนเดิม
-    คืน (ตัววนอ่าน chunk ที่เหลือ, chunk แรก)"""
+    """เปิดสตรีมและรอ chunk แรกเพื่อให้ error ช่วงต้น (404/429/503)
+    ยังถูกจัดการ/สลับรุ่นได้ก่อนส่ง HTTP response กลับไปยังผู้ใช้
+    คืน (ตัววนอ่าน chunk ที่เหลือ, chunk แรก, เวลาที่ได้รับ chunk แรก)"""
 
     async def invoke(model, config):
         stream = await client.aio.models.generate_content_stream(model=model, contents=contents, config=config)
         it = stream.__aiter__()
         try:
             first = await it.__anext__()
+            first_chunk_at = time.perf_counter()
         except StopAsyncIteration:
             first = None
-        return it, first
+            first_chunk_at = None
+        return it, first, first_chunk_at
 
     return await _call_with_fallback(invoke)
 
@@ -595,7 +600,7 @@ async def translate_stream(req: TranslateRequest):
         return StreamingResponse(cached_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
 
     t_gem0 = time.perf_counter()
-    it, first = await call_gemini_stream(prep["contents"])
+    it, first, t_first_chunk = await call_gemini_stream(prep["contents"])
     model_used = working_model
 
     async def event_stream():
@@ -642,10 +647,29 @@ async def translate_stream(req: TranslateRequest):
             return
 
         t_end = time.perf_counter()
-        first_ms = int((t_first - t_gem0) * 1000) if t_first else None
+        first_chunk_ms = int((t_first_chunk - t_gem0) * 1000) if t_first_chunk else None
+        first_bubble_ms = int((t_first - t_gem0) * 1000) if t_first else None
+        bubble_after_chunk_ms = (
+            int((t_first - t_first_chunk) * 1000)
+            if t_first and t_first_chunk else None
+        )
         total_ms = int((t_end - t_gem0) * 1000)
         img_ms = int((prep["t_img"] - prep["t_start"]) * 1000)
-        print(f"[timing] stream img={img_ms}ms first_bubble={first_ms}ms total={total_ms}ms model={model_used} in={prep['img_kb']}KB")
-        yield ndjson({"t": "done", "first_ms": first_ms, "total_ms": total_ms, "img_ms": img_ms})
+        print(
+            f"[timing] stream img={img_ms}ms "
+            f"gemini_first_chunk={first_chunk_ms}ms "
+            f"first_complete_bubble={first_bubble_ms}ms "
+            f"bubble_after_chunk={bubble_after_chunk_ms}ms "
+            f"total_translation={total_ms}ms "
+            f"model={model_used} in={prep['img_kb']}KB"
+        )
+        yield ndjson({
+            "t": "done",
+            "first_ms": first_bubble_ms,  # คงชื่อเดิมไว้เพื่อ backward compatibility กับ userscript
+            "first_chunk_ms": first_chunk_ms,
+            "first_complete_bubble_ms": first_bubble_ms,
+            "total_ms": total_ms,
+            "img_ms": img_ms,
+        })
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
