@@ -40,9 +40,11 @@ MODEL_CANDIDATES = [
         [
             *_env_models,
             os.environ.get("GEMINI_MODEL"),
+            # ทดลองความเร็ว: log เดิมของ 3.7-flash ช้า ~50 วินาทีกว่าจะได้บับเบิลแรก เลยลอง 3.5 ก่อน
+            # ถ้าอยากกลับไปให้ 3.7 มาก่อน ให้สลับบรรทัดนี้ หรือตั้ง GEMINI_MODEL บน Render
+            "gemini-3.5-flash",
             "gemini-3.7-flash",
             "gemini-3.6-flash",
-            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",  # เร็วและโควต้าแยก ใช้เป็นตัวสำรองสุดท้าย
         ]
     )
