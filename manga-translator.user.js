@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         iOS Manhwa Context-Aware Translator
 // @namespace    http://tampermonkey.net/
-// @version      2.5
+// @version      2.7
 // @description  แปล Manhwa อังกฤษ/ญี่ปุ่นเป็นไทย พร้อมจำบริบทแยกตามเรื่อง วางคำแปลกลืนกับภาพ
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
+// @grant        GM_registerMenuCommand
 // @connect      *
 // @run-at       document-idle
 // ==/UserScript==
@@ -15,6 +16,9 @@
 
   // ลิงก์จาก Render ของคุณ
   const API_BASE = 'https://translator-o53c.onrender.com';
+  // ชื่อไฟล์ glossary ทางการบนเซิร์ฟเวอร์ (glossaries/<ชื่อ>.json) ใช้เป็นค่าเริ่มต้นของทุกเรื่อง เช่น 'genshin' ('' = ไม่ใช้)
+  // เปลี่ยนเฉพาะเรื่องที่กำลังอ่านได้จากเมนู userscript "เลือก glossary" (ถ้าตัวจัดการ userscript มีเมนู)
+  const DEFAULT_FRANCHISE = 'genshin';
   const API_URL = API_BASE + '/translate';
   const API_STREAM_URL = API_BASE + '/translate_stream'; // ทยอยส่งบับเบิลกลับมาทีละกรอบ
 
@@ -29,7 +33,7 @@
   const MAX_UPLOAD_WIDTH = 1600;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
-  const CACHE_PREFIX = 'mtc5:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
+  const CACHE_PREFIX = 'mtc6:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
 
   let isEnabled = false;
   const processedImages = new WeakSet();
@@ -70,6 +74,36 @@
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .toLowerCase();
     return cleanPath || document.title.slice(0, 30).replace(/[^a-zA-Z0-9]+/g, '_');
+  }
+
+  // ---------- เลือก glossary ทางการ (franchise) ----------
+
+  const FRANCHISE_KEY = 'mtc-franchise:';
+  function getFranchise() {
+    try {
+      const v = localStorage.getItem(FRANCHISE_KEY + getSeriesId());
+      return v === null ? DEFAULT_FRANCHISE : v;
+    } catch (e) {
+      return DEFAULT_FRANCHISE;
+    }
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('เลือก glossary สำหรับเรื่องนี้', () => {
+      const cur = getFranchise();
+      const v = window.prompt('ชื่อไฟล์ glossary (เช่น genshin) เว้นว่าง = ไม่ใช้', cur);
+      if (v === null) return;
+      try {
+        localStorage.setItem(FRANCHISE_KEY + getSeriesId(), v.trim().toLowerCase());
+        // คำแปลที่แคชไว้ในเครื่องใช้ glossary เดิม -> ล้างเพื่อให้แปลใหม่
+        Object.keys(localStorage)
+          .filter((k) => k.startsWith(CACHE_PREFIX))
+          .forEach((k) => localStorage.removeItem(k));
+      } catch (e) {
+        /* ไม่เป็นไร */
+      }
+      window.location.reload();
+    });
   }
 
   // ---------- แคชคำแปลในเครื่อง ----------
@@ -218,6 +252,7 @@
   async function buildPayload(src, prevSrc) {
     const payload = {
       series_id: getSeriesId(),
+      franchise: getFranchise(),
       image_url: src,
       prev_image_url: USE_PREV_IMAGE ? prevSrc : null,
       referer: window.location.href,
@@ -691,9 +726,41 @@
     });
   }
 
+  // ชั้นวางกล่องคำแปล: ขนาด/ตำแหน่งตรงกับตัวรูปจริงเสมอ (ไม่ใช่ wrapper)
+  // กันกรณีเว็บจัดรูปให้อยู่กึ่งกลางหรือแคบกว่า wrapper ทำให้กล่องเลื่อนไปผิดที่
+  function syncLayer(layer, img) {
+    const cs = getComputedStyle(img);
+    Object.assign(layer.style, {
+      left: `${img.offsetLeft}px`,
+      top: `${img.offsetTop}px`,
+      width: `${img.offsetWidth}px`,
+      height: `${img.offsetHeight}px`,
+      transform: cs.transform === 'none' ? '' : cs.transform,
+      transformOrigin: cs.transformOrigin,
+    });
+  }
+
+  function getLayer(wrapper, img) {
+    let layer = Array.from(wrapper.children).find((c) => c.dataset && c.dataset.mtcLayer === '1');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.dataset.mtcLayer = '1';
+      Object.assign(layer.style, { position: 'absolute', pointerEvents: 'none', zIndex: '9' });
+      wrapper.appendChild(layer);
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => syncLayer(layer, img));
+        ro.observe(img);
+        ro.observe(wrapper);
+      }
+    }
+    syncLayer(layer, img);
+    return layer;
+  }
+
   function renderBubbles(wrapper, data, img) {
-    const W = wrapper.clientWidth || img.clientWidth;
-    const H = wrapper.clientHeight || img.clientHeight;
+    const layer = getLayer(wrapper, img);
+    const W = img.offsetWidth || wrapper.clientWidth;
+    const H = img.offsetHeight || wrapper.clientHeight;
     const ratio = W && H ? W / H : 0.7;
     const padX = 0.8; // ขยายกรอบออกเล็กน้อย (% ของความกว้างรูป) ให้ปิดตัวอักษรเดิมมิด
     const padY = padX * ratio; // ระยะเท่ากันในแนวตั้ง
@@ -760,7 +827,8 @@
         box.style.opacity = box.style.opacity === '0.1' ? '1' : '0.1';
       });
 
-      wrapper.appendChild(box);
+      box.style.pointerEvents = 'auto';
+      layer.appendChild(box);
       made.push({ box, inner, l: left, t: top, r: right, b: bottom, ow: right - left, oh: bottom - top, bg });
     });
 

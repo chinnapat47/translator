@@ -11,7 +11,8 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Response
+import secrets
+from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
@@ -70,6 +71,100 @@ BROWSER_UA = (
 SUPPORTED_MIMES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
 
 
+# --- Glossary สองชั้น ---
+# ชั้น 1 "ทางการ" (curated): ไฟล์ glossaries/*.json ที่คุณแก้เอง อยู่ใน repo ชนะเสมอ โมเดลเขียนทับไม่ได้
+# ชั้น 2 "เรียนรู้เอง" (learned): โมเดลจดจากหน้าที่เคยแปล อยู่ใน memory/<series_id>.json มีเพดาน เป็นแค่คำแนะนำ
+GLOSSARY_DIR = Path(__file__).parent / "glossaries"
+GLOSSARY_DIR.mkdir(exist_ok=True)
+DEFAULT_FRANCHISE = os.environ.get("DEFAULT_FRANCHISE", "")   # เช่น genshin (ถ้า userscript ไม่ได้ส่งมา)
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN")                  # ตั้งใน Render เพื่อเปิดใช้ DELETE /memory/<series_id>
+CURATED_MAX = 300      # จำนวน entry ทางการสูงสุดที่ใส่ใน prompt
+LEARNED_MAX = 200      # เพดานคำที่เรียนรู้เองต่อเรื่อง (ไฟล์ไม่บวมไปเรื่อยๆ)
+LEARNED_IN_PROMPT = 40
+_glossary_cache: dict = {}  # path -> (mtime, entries)
+
+
+def safe_franchise(name: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", (name or "").lower())[:40]
+
+
+def load_glossary_file(path: Path) -> list:
+    """อ่านไฟล์ glossary (รีโหลดเองเมื่อไฟล์เปลี่ยน). entry: th (จำเป็น), en, ja, aliases[], wrong_th[], note"""
+    try:
+        mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return []
+    hit = _glossary_cache.get(path)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data.get("entries", []) if isinstance(data, dict) else data
+        entries = [e for e in raw if isinstance(e, dict) and e.get("th")]
+    except Exception as e:
+        print(f"glossary load failed {path.name}: {e}")
+        entries = []
+    _glossary_cache[path] = (mtime, entries)
+    return entries
+
+
+def load_curated(franchise: Optional[str]) -> list:
+    entries = list(load_glossary_file(GLOSSARY_DIR / "common.json"))
+    f = safe_franchise(franchise or DEFAULT_FRANCHISE)
+    if f:
+        entries += load_glossary_file(GLOSSARY_DIR / f"{f}.json")
+    return entries[:CURATED_MAX]
+
+
+def curated_to_prompt(entries: list) -> str:
+    lines = []
+    for e in entries:
+        srcs = [x for x in [e.get("en"), e.get("ja"), *(e.get("aliases") or [])] if x]
+        line = f"- {' / '.join(srcs)} → {e['th']}" if srcs else f"- {e['th']}"
+        if e.get("note"):
+            line += f" ({e['note']})"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def curated_names(entries: list) -> set:
+    names = set()
+    for e in entries:
+        for x in [e.get("en"), e.get("ja"), e.get("th"), *(e.get("aliases") or [])]:
+            if x:
+                names.add(str(x).strip().lower())
+    return names
+
+
+def build_fix_pairs(entries: list) -> list:
+    """คู่ (คำไทยที่เคยผิด -> คำไทยที่ถูก) เรียงยาวก่อน ใช้แก้คำแปลหลังโมเดลตอบ (แก้ได้แน่นอนโดยไม่ต้องหวังให้โมเดลจำ)"""
+    pairs = []
+    for e in entries:
+        for w in e.get("wrong_th") or []:
+            if w and w != e["th"] and w not in e["th"]:
+                pairs.append((w, e["th"]))
+    pairs.sort(key=lambda x: len(x[0]), reverse=True)
+    return pairs
+
+
+def apply_fixes(text: str, pairs: list) -> str:
+    for wrong, right in pairs:
+        if wrong in text:
+            text = text.replace(wrong, right)
+    return text
+
+
+def fix_result(result: "PageTranslation", pairs: list) -> None:
+    if not pairs:
+        return
+    for b in result.bubbles:
+        b.thai_text = apply_fixes(b.thai_text, pairs)
+
+
+def entry_key(entry: str) -> str:
+    return entry.split("(")[0].strip().lower()
+
+
 # --- Schema ข้อมูลเข้า/ออก ---
 class TranslateRequest(BaseModel):
     series_id: str
@@ -80,6 +175,7 @@ class TranslateRequest(BaseModel):
     prev_image_b64: Optional[str] = None
     prev_image_mime: Optional[str] = None
     referer: str = ""
+    franchise: Optional[str] = None         # ชื่อไฟล์ glossary ทางการ เช่น "genshin" (ว่าง = ใช้ DEFAULT_FRANCHISE)
 
 
 class SpeechBubble(BaseModel):
@@ -400,6 +496,8 @@ async def health():
         "model": working_model,
         "candidates": MODEL_CANDIDATES,
         "cooling_down": cooling,
+        "glossaries": sorted(p.stem for p in GLOSSARY_DIR.glob("*.json")),
+        "default_franchise": DEFAULT_FRANCHISE or None,
     }
 
 
@@ -425,7 +523,10 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     if prev_mime and prev_mime not in SUPPORTED_MIMES:
         prev_bytes = None
 
-    cache_key = hashlib.sha1(img_bytes).hexdigest()
+    # glossary ทางการ (เปลี่ยนไฟล์แล้วแคชเก่าไม่ถูกใช้ เพราะลายเซ็นของ glossary อยู่ในคีย์)
+    curated = load_curated(req.franchise)
+    curated_sig = hashlib.sha1(json.dumps(curated, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    cache_key = hashlib.sha1(img_bytes + b"|" + curated_sig.encode()).hexdigest()
     cached = RESULT_CACHE.get(cache_key)
     if cached:
         RESULT_CACHE.move_to_end(cache_key)
@@ -433,7 +534,14 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 
     # 2. โหลดความจำของเรื่องนี้
     mem = load_memory(req.series_id)
-    glossary_text = "\n".join(f"- {item}" for item in mem["glossary"][-40:]) or "ยังไม่มีข้อมูล"
+    c_names = curated_names(curated)
+    learned = [g for g in mem["glossary"] if entry_key(g) not in c_names][-LEARNED_IN_PROMPT:]
+    glossary_block = (
+        "- รายการทางการ (ต้องใช้คำไทยตามนี้เท่านั้น ห้ามสะกดเอง ห้ามเปลี่ยน):\n"
+        + (curated_to_prompt(curated) or "ไม่มี")
+        + "\n- ที่ระบบจดจำเองจากหน้าก่อนๆ (อาจผิดได้ ถ้าขัดกับรายการทางการให้ยึดรายการทางการ):\n"
+        + ("\n".join(f"- {item}" for item in learned) or "ยังไม่มี")
+    )
     recent_text = "\n".join(mem["recent_dialogues"][-15:]) or "ยังไม่มีบทสนทนาก่อนหน้า"
 
     # 3. สร้าง Prompt พร้อมบริบท 
@@ -442,8 +550,8 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 
 [ข้อมูลเรื่องนี้]
 - แนวเรื่อง (Genre): {mem['genre']}
-- ตัวละครและศัพท์เฉพาะที่รู้แล้ว:
-{glossary_text}
+- ตัวละครและศัพท์เฉพาะ:
+{glossary_block}
 
 [บทสนทนาล่าสุดจากหน้าก่อนหน้า]
 {recent_text}
@@ -460,7 +568,8 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 9. ถ้าข้อความในกรอบคำพูดเดียวกันเป็นประโยคเดียวกันแต่ถูกแบ่งเป็นหลายบรรทัดหรือหลายส่วน (เช่น คำท้ายประโยคที่ตัวอักษรจางหรือเล็กกว่า) ให้รวมเป็นรายการเดียว แปลเป็นประโยคต่อเนื่อง และให้ `box_2d` ครอบทุกบรรทัดนั้น ห้ามแยกเป็นหลายรายการ
 10. ก่อนแปลทุกกรอบ ให้ถอดข้อความต้นฉบับที่เห็นจริงลงใน `source_text` ให้ตรงตามภาพก่อน แล้วค่อยแปลจากข้อความนั้นเท่านั้น ห้ามเดาเนื้อหาที่อ่านไม่ออกให้เป็นเรื่องอื่น ถ้าตัวอักษรเล็กหรือเบลอ ให้อนุมานจากบริบทของฉากอย่างระมัดระวัง
 11. ข้อความภาษาอังกฤษหรือภาษาอื่นที่เป็นบทพูดหรือคำบรรยาย (รวมถึงตัวอักษรแต่งหรือตัวอักษรเล็กในพื้นหลัง) ต้องแปลเป็นไทยด้วย ห้ามทิ้งไว้เป็นภาษาเดิม ยกเว้นเสียงเอฟเฟกต์ตามข้อ 4
-12. ชื่อตัวละครและศัพท์เฉพาะ: ใช้ตามที่เขียนในภาพหรือใน glossary ที่ให้ไว้เท่านั้น ถ้าไม่แน่ใจให้ทับศัพท์ตามที่เห็น ห้ามเดาจากความรู้นอกภาพ และใช้ชื่อเดิมให้สม่ำเสมอทุกกรอบ
+12. ชื่อตัวละครและศัพท์เฉพาะ: ถ้าอยู่ในรายการทางการ ให้ใช้คำไทยตามนั้นเป๊ะ (จับคู่จากชื่ออังกฤษ/ญี่ปุ่น/ชื่อเรียกอื่นที่ระบุไว้) ถ้าไม่อยู่ในรายการ ให้ใช้ตามที่เขียนในภาพ หรือทับศัพท์ตามที่เห็น ห้ามเดาจากความรู้นอกภาพ และใช้ชื่อเดิมให้สม่ำเสมอทุกกรอบ
+    คำคาตาคานะที่ยืมมาจากภาษาอังกฤษ (เช่น スター) ถ้าไม่ใช่ชื่อเฉพาะ ให้แปลตามความหมาย (star = ดาว) ห้ามทับเสียงทีละตัวอักษร
 13. ถ้ามีคำสแลง คำสองแง่สองง่าม หรือบทสนทนาแนวผู้ใหญ่ ให้แปลตามความหมายและน้ำเสียงจริงของต้นฉบับด้วยภาษาพูดคนไทย ไม่ต้องทำให้สุภาพขึ้นหรือหยาบขึ้นกว่าเดิม
 """
 
@@ -475,6 +584,8 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     return {
         "cached": None,
         "cache_key": cache_key,
+        "curated_names": c_names,
+        "fix_pairs": build_fix_pairs(curated),
         "contents": contents,
         "t_start": t_start,
         "t_img": t_img,
@@ -491,7 +602,7 @@ def parse_gemini_text(text: Optional[str]) -> PageTranslation:
         raise HTTPException(status_code=502, detail="Gemini ตอบกลับในรูปแบบที่อ่านไม่ได้ ลองใหม่อีกครั้ง")
 
 
-async def finalize_translation(series_id: str, cache_key: str, result: PageTranslation):
+async def finalize_translation(series_id: str, cache_key: str, result: PageTranslation, c_names: frozenset = frozenset()):
     RESULT_CACHE[cache_key] = result.model_dump_json()
     while len(RESULT_CACHE) > RESULT_CACHE_MAX:
         RESULT_CACHE.popitem(last=False)
@@ -504,8 +615,13 @@ async def finalize_translation(series_id: str, cache_key: str, result: PageTrans
                 mem["genre"] = result.detected_genre
 
             for entry in result.new_glossary:
-                if entry not in mem["glossary"]:
-                    mem["glossary"].append(entry)
+                k = entry_key(entry)
+                if not k or k in c_names:
+                    continue  # ซ้ำกับรายการทางการ -> ไม่จด (ทางการชนะเสมอ)
+                # ชื่อเดียวกัน: ฉบับใหม่แทนที่ฉบับเก่า (ไม่สะสมซ้ำ)
+                mem["glossary"] = [g for g in mem["glossary"] if entry_key(g) != k]
+                mem["glossary"].append(entry)
+            mem["glossary"] = mem["glossary"][-LEARNED_MAX:]
 
             for b in result.bubbles:
                 mem["recent_dialogues"].append(f"[{b.speaker_desc}]: {b.thai_text}")
@@ -537,8 +653,21 @@ async def translate_manhwa_page(req: TranslateRequest, response: Response):
     print(f"[timing] {timing} model={working_model} in={prep['img_kb']}KB")
 
     result = parse_gemini_text(gem.text)
-    await finalize_translation(req.series_id, prep["cache_key"], result)
+    fix_result(result, prep["fix_pairs"])
+    await finalize_translation(req.series_id, prep["cache_key"], result, prep["curated_names"])
     return result
+
+
+@app.delete("/memory/{series_id}")
+async def reset_memory(series_id: str, x_admin_token: Optional[str] = Header(None)):
+    """ล้างความจำที่เรียนรู้เองของเรื่องนั้น (glossary ทางการไม่ถูกแตะ) ต้องตั้ง ADMIN_TOKEN ใน Render ก่อน"""
+    if not ADMIN_TOKEN or not x_admin_token or not secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ (ตรวจ ADMIN_TOKEN และ header X-Admin-Token)")
+    path = get_memory_path(series_id)
+    async with memory_lock:
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+    return {"deleted": existed}
 
 
 STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -593,12 +722,14 @@ async def translate_stream(req: TranslateRequest):
                         b = SpeechBubble.model_validate(raw)
                     except ValidationError:
                         continue
+                    b.thai_text = apply_fixes(b.thai_text, prep["fix_pairs"])
                     if t_first is None:
                         t_first = time.perf_counter()
                     yield ndjson({"t": "bubble", "b": b.model_dump()})
 
             result = parse_gemini_text("".join(parts))
-            await finalize_translation(req.series_id, prep["cache_key"], result)
+            fix_result(result, prep["fix_pairs"])
+            await finalize_translation(req.series_id, prep["cache_key"], result, prep["curated_names"])
         except HTTPException as e:
             yield ndjson({"t": "error", "status": e.status_code, "detail": str(e.detail)})
             return
