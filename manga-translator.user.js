@@ -615,8 +615,11 @@
     const availH = box.clientHeight - 4;
     const availW = box.clientWidth - 6;
     if (!(availH > 0 && availW > 0)) return;
+    // เพดานฟอนต์อิงความกว้างหน้ามังงะด้วย (ไม่ใช่แค่ขนาดกรอบ) กรอบใหญ่ที่ข้อความสั้นจะได้ไม่ตัวโตเกิน
+    const pageW = (box.parentElement && box.parentElement.clientWidth) || availW;
+    const cap = Math.max(10, Math.min(pageW * 0.034, 30));
     let lo = 7;
-    let hi = Math.max(lo, Math.min(availH * 0.85, availW * 0.6, 42));
+    let hi = Math.max(lo, Math.min(availH * 0.8, availW * 0.5, cap));
     for (let i = 0; i < 7; i++) {
       const mid = (lo + hi) / 2;
       inner.style.fontSize = `${mid}px`;
