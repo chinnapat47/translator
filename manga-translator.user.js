@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iOS Manhwa Context-Aware Translator
 // @namespace    http://tampermonkey.net/
-// @version      2.4
+// @version      2.3
 // @description  แปล Manhwa อังกฤษ/ญี่ปุ่นเป็นไทย พร้อมจำบริบทแยกตามเรื่อง วางคำแปลกลืนกับภาพ
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -29,7 +29,7 @@
   const MAX_UPLOAD_WIDTH = 1000;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
-  const CACHE_PREFIX = 'mtc4:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
+  const CACHE_PREFIX = 'mtc1:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
 
   let isEnabled = false;
   const processedImages = new WeakSet();
@@ -60,12 +60,10 @@
     });
   }
 
-  // ดึงชื่อเรื่องจาก URL เพื่อใช้แยกไฟล์ความจำ (รองรับทั้งเว็บมังฮวา มังงะ และโดจินที่เปลี่ยนเลขหน้าท้าย URL)
+  // ดึงชื่อเรื่องจาก URL เพื่อใช้แยกไฟล์ความจำ
   function getSeriesId() {
     const cleanPath = window.location.pathname
-      .replace(/\/s\/[a-f0-9]+\/(\d+)-\d+\/?$/i, '/g/$1') // รูปแบบ /s/<hash>/<gid>-<page>
-      .replace(/\/(chapter|ch|ep|episode|vol|page|p)[-_\/]?\d+.*$/i, '')
-      .replace(/\/\d+\/?$/, '') // ตัดเลขหน้าท้าย URL เช่น /g/123456/2/ -> /g/123456
+      .replace(/\/(chapter|ch|ep|episode|vol)[-_]?\d+.*$/i, '')
       .replace(/^\/+|\/+$/g, '')
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .toLowerCase();
@@ -489,11 +487,9 @@
 
   // ---------- สีพื้นกรอบคำพูด (ให้คำแปลกลืนกับภาพ) ----------
 
-  // ประเมินสีพื้นจาก "ขอบด้านใน" ของกรอบแทนการสุ่มทั้งกรอบ
-  // ช่วยลดโอกาสนำสีตัวอักษรเดิมมาปนเป็นสีพื้น โดยไม่ต้องใช้ API เพิ่ม
+  // หาสีที่พบมากที่สุดในกรอบ (ตัวอักษรเดิมเป็นส่วนน้อย จึงได้สีพื้นของกรอบ)
   function sampleBox(canvas, box) {
     try {
-      if (!canvas || !Array.isArray(box) || box.length !== 4) return null;
       const cw = canvas.width;
       const ch = canvas.height;
       const ys = [Number(box[0]), Number(box[2])].sort((a, b) => a - b);
@@ -504,24 +500,16 @@
       const y1 = Math.min(ch, Math.ceil((ys[1] / 1000) * ch));
       const w = x1 - x0;
       const h = y1 - y0;
-      if (!(w >= 3 && h >= 3)) return null;
-
+      if (!(w >= 2 && h >= 2)) return null;
       const data = canvas.getContext('2d').getImageData(x0, y0, w, h).data;
-      const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 6000)));
-      const bandX = Math.max(1, Math.floor(w * 0.18));
-      const bandY = Math.max(1, Math.floor(h * 0.18));
+      const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4000)));
       const buckets = new Map();
-
-      // เก็บตัวอย่างจากขอบบน/ล่าง/ซ้าย/ขวา ไม่เน้นกลางกรอบที่มีตัวอักษร
       for (let y = 0; y < h; y += step) {
         for (let x = 0; x < w; x += step) {
-          const inEdge = y < bandY || y >= h - bandY || x < bandX || x >= w - bandX;
-          if (!inEdge) continue;
           const i = (y * w + x) * 4;
           const r = data[i];
           const g = data[i + 1];
           const b = data[i + 2];
-          // แบ่งสีเป็นช่วงละ 16 ระดับ เพื่อรวมสีที่ใกล้เคียงกันจาก JPEG
           const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
           let e = buckets.get(key);
           if (!e) {
@@ -534,12 +522,11 @@
           e.b += b;
         }
       }
-
       let best = null;
       buckets.forEach((e) => {
         if (!best || e.c > best.c) best = e;
       });
-      if (!best || !best.c) return null;
+      if (!best) return null;
       const r = Math.round(best.r / best.c);
       const g = Math.round(best.g / best.c);
       const b = Math.round(best.b / best.c);
@@ -617,11 +604,8 @@
     const availH = box.clientHeight - 4;
     const availW = box.clientWidth - 6;
     if (!(availH > 0 && availW > 0)) return;
-    // เพดานฟอนต์อิงความกว้างหน้ามังงะด้วย (ไม่ใช่แค่ขนาดกรอบ) กรอบใหญ่ที่ข้อความสั้นจะได้ไม่ตัวโตเกิน
-    const pageW = (box.parentElement && box.parentElement.clientWidth) || availW;
-    const cap = Math.max(10, Math.min(pageW * 0.034, 30));
     let lo = 7;
-    let hi = Math.max(lo, Math.min(availH * 0.8, availW * 0.5, cap));
+    let hi = Math.max(lo, Math.min(availH * 0.85, availW * 0.6, 42));
     for (let i = 0; i < 7; i++) {
       const mid = (lo + hi) / 2;
       inner.style.fontSize = `${mid}px`;
@@ -638,57 +622,8 @@
     resizeTimer = setTimeout(() => renderedBoxes.forEach((m) => fitFont(m.box, m.inner)), 250);
   });
 
-  const rectsByWrapper = new WeakMap(); // wrapper -> กรอบที่วาดอยู่ (ไว้กันกรอบคำแปลทับกัน)
-
   function clearBoxes(wrapper) {
     wrapper.querySelectorAll('[data-mtc-box="1"]').forEach((b) => b.remove());
-    rectsByWrapper.delete(wrapper);
-  }
-
-  // ถ้ากรอบทับกัน ให้แบ่งตรงกลางส่วนที่ทับ (บน/ล่าง หรือ ซ้าย/ขวา แล้วแต่ทิศที่ทับน้อยกว่า)
-  // กรอบแต่ละอันจะไม่ถูกบีบเหลือน้อยกว่า 45% ของขนาดเดิม และกรอบที่ซ้อนกันเกือบหมดจะไม่แตะ
-  // คืนชุดกรอบที่ถูกปรับ
-  function separateRects(all, fresh, W, H) {
-    const GAP = 0.2; // % เว้นช่องระหว่างกรอบ
-    const KEEP = 0.45;
-    const changed = new Set();
-    fresh.forEach((e) => {
-      all.forEach((o) => {
-        if (o === e) return;
-        const ox = Math.min(e.r, o.r) - Math.max(e.l, o.l);
-        const oy = Math.min(e.b, o.b) - Math.max(e.t, o.t);
-        if (ox <= 0 || oy <= 0) return;
-        const smaller = Math.min((e.r - e.l) * (e.b - e.t), (o.r - o.l) * (o.b - o.t));
-        if (ox * oy > 0.7 * smaller) return; // ซ้อนกันเกือบหมด (กรอบซ้อนในกรอบ) ไม่แตะ
-        if (oy * H <= ox * W) {
-          const [up, dn] = e.t + e.b <= o.t + o.b ? [e, o] : [o, e];
-          const cut = (Math.max(e.t, o.t) + Math.min(e.b, o.b)) / 2;
-          up.b = Math.min(up.b, Math.max(cut - GAP / 2, up.t + KEEP * up.oh));
-          dn.t = Math.max(dn.t, Math.min(cut + GAP / 2, dn.b - KEEP * dn.oh));
-        } else {
-          const [lf, rt] = e.l + e.r <= o.l + o.r ? [e, o] : [o, e];
-          const cut = (Math.max(e.l, o.l) + Math.min(e.r, o.r)) / 2;
-          lf.r = Math.min(lf.r, Math.max(cut - GAP / 2, lf.l + KEEP * lf.ow));
-          rt.l = Math.max(rt.l, Math.min(cut + GAP / 2, rt.r - KEEP * rt.ow));
-        }
-        changed.add(e);
-        changed.add(o);
-      });
-    });
-    return changed;
-  }
-
-  function applyRect(e, W, H) {
-    const wPx = ((e.r - e.l) / 100) * W;
-    const hPx = ((e.b - e.t) / 100) * H;
-    Object.assign(e.box.style, {
-      top: `${e.t}%`,
-      left: `${e.l}%`,
-      width: `${e.r - e.l}%`,
-      height: `${e.b - e.t}%`,
-      borderRadius: `${Math.round(Math.min(wPx, hPx) * 0.18)}px`,
-      boxShadow: `0 0 2px 1px ${e.bg}`, // กรอบที่ถูกบีบ ลดเงาเบลอไม่ให้ล้ำไปทับข้างเคียง
-    });
   }
 
   function renderBubbles(wrapper, data, img) {
@@ -703,11 +638,9 @@
       const bx = b.box_2d;
       if (!Array.isArray(bx) || bx.length !== 4 || !b.thai_text) return;
       const nums = bx.map(Number);
-      if (nums.some((n) => !Number.isFinite(n) || n < 0 || n > 1000)) return;
+      if (nums.some(Number.isNaN)) return;
       const ys = [nums[0], nums[2]].sort((a, c) => a - c);
       const xs = [nums[1], nums[3]].sort((a, c) => a - c);
-      // กรอบที่แคบ/สูงเป็นศูนย์มักเป็นพิกัดผิดพลาดจากโมเดล
-      if (xs[1] - xs[0] < 3 || ys[1] - ys[0] < 3) return;
       const left = Math.max(0, xs[0] / 10 - padX);
       const top = Math.max(0, ys[0] / 10 - padY);
       const right = Math.min(100, xs[1] / 10 + padX);
@@ -721,7 +654,6 @@
 
       const box = document.createElement('div');
       box.dataset.mtcBox = '1';
-      box.lang = 'th'; // ให้เบราว์เซอร์ตัดบรรทัดตามขอบคำไทย
       const inner = document.createElement('span');
       inner.textContent = b.thai_text;
       Object.assign(inner.style, { display: 'block', maxWidth: '100%' });
@@ -761,19 +693,11 @@
       });
 
       wrapper.appendChild(box);
-      made.push({ box, inner, l: left, t: top, r: right, b: bottom, ow: right - left, oh: bottom - top, bg });
+      made.push({ box, inner });
     });
 
-    // กันกรอบทับกัน (รวมกับกรอบที่วาดไปก่อนหน้าแล้วตอนสตรีม) แล้วค่อยวัดและปรับฟอนต์
-    let list = rectsByWrapper.get(wrapper);
-    if (!list) {
-      list = [];
-      rectsByWrapper.set(wrapper, list);
-    }
-    const changed = separateRects(list.concat(made), made, W, H);
-    changed.forEach((e) => applyRect(e, W, H));
-    list.push(...made);
-    new Set([...made, ...changed]).forEach((m) => fitFont(m.box, m.inner));
+    // วัดและปรับฟอนต์หลังใส่ครบทุกกล่อง แล้วค่อยให้ค่อยๆ ปรากฏพร้อมกัน
+    made.forEach((m) => fitFont(m.box, m.inner));
     made.forEach((m) => renderedBoxes.push(m));
     requestAnimationFrame(() => {
       made.forEach((m) => {
@@ -800,7 +724,6 @@
       Array.from(w.children).forEach((c) => {
         if (c !== img) c.remove(); // ล้างคำแปล/ป้ายของรูปเก่า
       });
-      rectsByWrapper.delete(w);
     }
     processedImages.delete(img);
     pendingImages.delete(img);
