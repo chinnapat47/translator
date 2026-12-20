@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iOS Manhwa Context-Aware Translator
 // @namespace    http://tampermonkey.net/
-// @version      2.3
+// @version      2.4
 // @description  แปล Manhwa อังกฤษ/ญี่ปุ่นเป็นไทย พร้อมจำบริบทแยกตามเรื่อง วางคำแปลกลืนกับภาพ
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -29,7 +29,7 @@
   const MAX_UPLOAD_WIDTH = 1000;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
-  const CACHE_PREFIX = 'mtc3:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
+  const CACHE_PREFIX = 'mtc4:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
 
   let isEnabled = false;
   const processedImages = new WeakSet();
@@ -60,10 +60,12 @@
     });
   }
 
-  // ดึงชื่อเรื่องจาก URL เพื่อใช้แยกไฟล์ความจำ
+  // ดึงชื่อเรื่องจาก URL เพื่อใช้แยกไฟล์ความจำ (รองรับทั้งเว็บมังฮวา มังงะ และโดจินที่เปลี่ยนเลขหน้าท้าย URL)
   function getSeriesId() {
     const cleanPath = window.location.pathname
-      .replace(/\/(chapter|ch|ep|episode|vol)[-_]?\d+.*$/i, '')
+      .replace(/\/s\/[a-f0-9]+\/(\d+)-\d+\/?$/i, '/g/$1') // รูปแบบ /s/<hash>/<gid>-<page>
+      .replace(/\/(chapter|ch|ep|episode|vol|page|p)[-_\/]?\d+.*$/i, '')
+      .replace(/\/\d+\/?$/, '') // ตัดเลขหน้าท้าย URL เช่น /g/123456/2/ -> /g/123456
       .replace(/^\/+|\/+$/g, '')
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .toLowerCase();
@@ -719,6 +721,7 @@
 
       const box = document.createElement('div');
       box.dataset.mtcBox = '1';
+      box.lang = 'th'; // ให้เบราว์เซอร์ตัดบรรทัดตามขอบคำไทย
       const inner = document.createElement('span');
       inner.textContent = b.thai_text;
       Object.assign(inner.style, { display: 'block', maxWidth: '100%' });

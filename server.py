@@ -70,6 +70,7 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 SUPPORTED_MIMES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
+GENERIC_GENRES = {"unknown", "manga", "manhwa", "doujinshi", "fantasy", "romance", "action"}
 
 
 # --- Schema ข้อมูลเข้า/ออก ---
@@ -113,7 +114,7 @@ class SpeechBubble(BaseModel):
 
 
 class PageTranslation(BaseModel):
-    detected_genre: Optional[str] = None   # แนวเรื่อง เช่น "Murim", "Modern Action", "Fantasy"
+    detected_genre: Optional[str] = None   # แนวเรื่อง เช่น "Murim", "Modern Action", "Fantasy", "Genshin Impact"
     new_glossary: list[str] = []           # ตัวละคร/ศัพท์ใหม่ที่เจอในหน้านี้
     bubbles: list[SpeechBubble]
 
@@ -246,7 +247,28 @@ async def _call_with_fallback(invoke):
         use_thinking = True
         for attempt in range(len(delays) + 1):
             try:
-                cfg = dict(response_mime_type="application/json", response_schema=PageTranslation)
+                cfg = dict(
+                    response_mime_type="application/json",
+                    response_schema=PageTranslation,
+                    safety_settings=[
+                        types.SafetySetting(
+                            category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                            threshold=types.HarmBlockThreshold.OFF,
+                        ),
+                        types.SafetySetting(
+                            category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+                            threshold=types.HarmBlockThreshold.OFF,
+                        ),
+                        types.SafetySetting(
+                            category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                            threshold=types.HarmBlockThreshold.OFF,
+                        ),
+                        types.SafetySetting(
+                            category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                            threshold=types.HarmBlockThreshold.OFF,
+                        ),
+                    ],
+                )
                 if model.startswith("gemini-3"):
                     # ค่าเริ่มต้นของตระกูล 3 คือคิดระดับ medium ซึ่งช้า งานอ่านแล้วแปลใช้ low พอ
                     # (LOW รองรับทุกรุ่น; MINIMAL ใช้กับ 3.7/3.8 ไม่ได้)
@@ -440,7 +462,7 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 
     # 3. สร้าง Prompt พร้อมบริบท
     prompt = f"""
-คุณคือนักแปล Manhwa มืออาชีพที่แปลจากภาษาอังกฤษ/ญี่ปุ่น เป็นภาษาไทยให้เป็นธรรมชาติ
+คุณคือนักแปล Manhwa / Manga / Doujinshi มืออาชีพที่แปลจากภาษาอังกฤษ/ญี่ปุ่น เป็นภาษาไทยให้เป็นธรรมชาติ
 
 [ข้อมูลเรื่องนี้]
 - แนวเรื่อง (Genre): {mem['genre']}
@@ -454,7 +476,7 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 1. แปลเฉพาะข้อความที่อยู่ใน "ภาพหลัก (ภาพสุดท้าย)" เท่านั้น หากมีภาพก่อนหน้าแนบมา ให้ใช้ดูหน้าตาตัวละครและบริบทต่อเนื่องเท่านั้น ห้ามดึงพิกัดจากภาพก่อนหน้า
 2. ดูหางกรอบคำพูดและหน้าตาตัวละครเพื่อระบุเพศ/อารมณ์ใน `speaker_desc` และเลือกสรรพนามใน `pronoun_style` ให้เข้ากับแนวเรื่อง (เช่น แนว Murim/แฟนตาซี ใช้ ข้า/เจ้า, แนวปัจจุบันใช้ ฉัน/นาย หรือ กู/มึง ตามความสนิท)
 3. แปลให้ได้ "น้ำหนักอารมณ์" เท่าต้นฉบับ: ถ้าตัวละครตะโกน โกรธ ประหม่า เขินอาย ประชด หรืออ้อน ต้องให้ความรู้สึกนั้นออกมาตรงๆ ไม่ลดความแรง ไม่ทำให้สุภาพหรือซอฟต์กว่าต้นฉบับ ไม่เติมคำสุภาพที่ต้นฉบับไม่มี และไม่ตัดความหมายทิ้ง ใช้ภาษาพูดของคนไทยจริงๆ มากกว่าภาษาเขียน อ่านลื่นตา ไม่แปลตรงตัวทื่อๆ
-4. ข้ามเสียงเอฟเฟกต์ (SFX) ขนาดใหญ่ที่เป็นส่วนหนึ่งของฉาก
+4. ข้ามเสียงเอฟเฟกต์ (SFX) ขนาดใหญ่ที่เป็นส่วนหนึ่งของฉาก แต่ให้แปล "ข้อความลายมือเล็กๆ นอกกรอบคำพูด" (เช่น เสียงบ่นพึมพำ มุกตบมุก เสียงกระซิบ หรือเสียงหอบ/ครางสั้นๆ) ด้วย
 5. หากเจอชื่อตัวละครใหม่หรือศัพท์เฉพาะสำคัญที่ยังไม่มีในลิสต์ ให้เพิ่มใน `new_glossary` ในรูปแบบ "ชื่อ (เพศ, เรียกตัวเอง/เรียกอีกฝ่าย, ลักษณะการพูด/คำลงท้ายประจำตัว)" เขียนให้สั้น เพื่อให้หน้าถัดไปรักษาเสียงตัวละครได้ตรงกัน
 6. ระบุพิกัดกรอบคำพูดใน `box_2d` แบบ [ymin, xmin, ymax, xmax] (สเกล 0-1000)
 7. ให้ `box_2d` ครอบข้อความต้นฉบับทั้งหมดในกรอบคำพูดนั้นให้มิดทุกตัวอักษร แต่อย่าลามไปทับภาพวาดนอกกรอบ เพราะคำแปลจะถูกวางทับตรงกรอบนี้
@@ -465,6 +487,9 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 12. รักษาสิ่งที่สื่ออารมณ์ไว้: คำอุทาน เสียงตกใจ/สะดุ้ง/ถอนหายใจ (เช่น อะ เอ๊ะ หวา ฮึ), การลากเสียง, ประโยคที่พูดไม่จบหรือสะดุด (...), เครื่องหมายอย่าง ! ? … ～ ♪ และข้อความที่ตัวใหญ่/ตัวหนาเพื่อสื่อว่าตะโกน อย่าตัดทิ้งเพื่อให้กระชับ
 13. เลือกระดับภาษา (สุภาพ/กันเอง/ห้วน) จากความสัมพันธ์ระหว่างผู้พูดกับผู้ฟัง เช่น รุ่นพี่-รุ่นน้อง ครู-นักเรียน เพื่อนสนิท คนแปลกหน้า ไม่ใช้ระดับเดียวกันทุกคน
 14. ถ้าเป็นแฟนเวิร์กของเกม/อนิเมะ/ซีรีส์ที่มีอยู่จริง (เช่น Genshin Impact, Blue Archive) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/สถานที่/ศัพท์ตามที่แฟนไทยหรือเกมฉบับไทยใช้ ถ้าไม่แน่ใจให้ทับศัพท์ให้สม่ำเสมอ และยึดลักษณะการพูดเฉพาะตัวของตัวละครในต้นฉบับเท่าที่แน่ใจ (เช่น Paimon เรียกตัวเองด้วยชื่อ) ห้ามเดาสิ่งที่ไม่รู้ ถ้าไม่รู้จักตัวละครให้ตีความจากภาพและบทสนทนา
+15. ใช้ภาษาพูดจริงของคนไทยทั้งเรื่อง: เลือกสรรพนามกันเองตามความสนิท (เช่น ฉัน/เธอ/นาย/เรา/ผม/คุณ ตามคู่สนทนา) หลีกเลี่ยงคำทางการหรือภาษาเขียน (เช่น ท่าน ดิฉัน กระผม โปรด) เว้นแต่ตัวละครพูดทางการจริงตามต้นฉบับหรือแนวเรื่องตามข้อ 2 กำหนดไว้ (เช่น ข้า/เจ้า) แปลให้ตรงความหมายด้วยคำง่ายๆ ที่คนใช้ในชีวิตประจำวัน ไม่ใส่คำหรูหรือสำนวนโวหารเกินต้นฉบับ
+16. ถ้าเจอคำสแลง คำสองแง่สองง่าม หรือศัพท์เฉพาะของแนวผู้ใหญ่ ให้แปลตามความหมายที่ใช้จริงในฉากนั้นด้วยคำที่คนไทยใช้พูดในสถานการณ์เดียวกัน ห้ามแปลตรงตัวตามพจนานุกรม และห้ามเลี่ยงหรือทำให้สุภาพลง ให้ตรงไปตรงมาเท่าต้นฉบับ ตัวอย่างหลักการ: "came already" ในฉากที่สื่อถึงความหมายแฝง ให้แปลว่า "เสร็จแล้วเหรอ" ไม่ใช่ "ถึงแล้วหรอ" (เพราะ "ถึง" แปลว่า arrive)
+17. เรียงลำดับรายการใน `bubbles` ตามลำดับการอ่านจริง: ถ้าเป็นหน้าขาวดำหรือจัดช่องแบบมังงะ/โดจินญี่ปุ่น ให้เรียงจาก "ขวาไปซ้าย, บนลงล่าง" แต่ถ้าเป็นภาพสีแนวตั้งแบบ Manhwa/Webtoon ให้เรียงจาก "บนลงล่าง, ซ้ายไปขวา" เพื่อให้ประวัติบทสนทนาต่อเนื่องถูกต้อง
 """
 
     contents = []
@@ -503,8 +528,11 @@ async def finalize_translation(series_id: str, cache_key: str, result: PageTrans
     try:
         async with memory_lock:
             mem = load_memory(series_id)
-            if result.detected_genre and mem["genre"] == "Unknown":
-                mem["genre"] = result.detected_genre
+            if result.detected_genre:
+                cur_g = mem["genre"].lower()
+                new_g = result.detected_genre.lower()
+                if (cur_g in GENERIC_GENRES and new_g not in GENERIC_GENRES) or mem["genre"] == "Unknown":
+                    mem["genre"] = result.detected_genre
 
             for entry in result.new_glossary:
                 if entry not in mem["glossary"]:
@@ -622,3 +650,6 @@ async def translate_stream(req: TranslateRequest):
         yield ndjson({"t": "done", "first_ms": first_ms, "total_ms": total_ms, "img_ms": img_ms, "model": model_used})
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
+```[cite: 1]
+
+อย่าลืมแก้ฟังก์ชัน `getSeriesId()` ใน `manga-translator_user.js` ตามข้อ 4 ด้วยนะครับ ไม่งั้นความจำที่เพิ่มใน `server.py` จะรีเซ็ตทุกครั้งที่เปลี่ยนหน้าบนเว็บโดจิน[cite: 2]
