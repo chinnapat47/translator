@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import time
 import unicodedata
-from contextlib import asynccontextmanager
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -21,26 +20,7 @@ from google import genai
 from google.genai import types
 from google.genai import errors as genai_errors
 
-# ใช้ HTTP connection pool ร่วมกันทุก request ลดต้นทุนการเปิด TCP/TLS connection ซ้ำ
-HTTP_CLIENT: Optional[httpx.AsyncClient] = None
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global HTTP_CLIENT
-    HTTP_CLIENT = httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=httpx.Timeout(25.0, connect=10.0),
-        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
-    )
-    try:
-        yield
-    finally:
-        await HTTP_CLIENT.aclose()
-        HTTP_CLIENT = None
-
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
@@ -51,18 +31,12 @@ app.add_middleware(
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 # ไล่ลองโมเดลตามลำดับ ถ้าตัวไหนใช้ไม่ได้ (404) จะข้ามไปตัวถัดไปเอง
-# ตั้งบน Render ได้ 2 แบบ:
-#   GEMINI_MODEL  = ชื่อเดียว  -> ลองตัวนี้ก่อน แล้วค่อยไล่ลิสต์ด้านล่าง
-#   GEMINI_MODELS = ชื่อคั่นด้วยจุลภาค (เช่น gemini-3.5-flash,gemini-3.5-flash-lite) -> ลองตามลำดับนี้ก่อน
-_env_models = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()]
+# ตั้ง GEMINI_MODEL ใน Render เพื่อบังคับให้ลองตัวที่ต้องการก่อน
 MODEL_CANDIDATES = [
     m
     for m in dict.fromkeys(
         [
-            *_env_models,
             os.environ.get("GEMINI_MODEL"),
-            # 3.7 คุณภาพคำแปลดีกว่า 3.5 จึงให้มาก่อน (ถ้าโควต้าเต็ม/ใช้ไม่ได้ จะไล่ลงไปตัวถัดไปเอง)
-            # ตั้ง GEMINI_MODEL / GEMINI_MODELS บน Render เพื่อบังคับลำดับเองได้
             "gemini-3.7-flash",
             "gemini-3.6-flash",
             "gemini-3.5-flash",
@@ -111,28 +85,19 @@ class TranslateRequest(BaseModel):
 
 
 def clean_thai_text(text: str) -> str:
-    """เก็บกวาดคำแปลให้อ่านสะอาดตา: ตัดช่องว่าง/ขึ้นบรรทัด/สัญลักษณ์ markdown ที่โมเดลเผลอใส่มา
-    และจัดวรรคตอนให้เป็นแบบที่คนไทยพิมพ์จริง (ไม่แตะเนื้อความ)"""
+    """เก็บกวาดรูปแบบข้อความให้อ่านสะอาด โดยไม่แตะเนื้อความ/อารมณ์
+    (ไม่ลด ! ? หรือเสียงลากยาว ไม่ตัดเครื่องหมายคำพูด)"""
     if not text:
         return ""
     t = unicodedata.normalize("NFC", text)
     t = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff]", "", t)       # อักขระล่องหน
     t = re.sub(r"(\*\*|__|`+)", "", t)                            # markdown ตัวหนา/โค้ด
-    t = re.sub(r"\s*[\r\n]+\s*", " ", t)                          # ขึ้นบรรทัดเอง -> เว้นวรรค (ให้เบราว์เซอร์ตัดบรรทัดให้)
+    t = re.sub(r"\s*[\r\n]+\s*", " ", t)                          # ขึ้นบรรทัดเอง -> ให้เบราว์เซอร์ตัดให้
     t = re.sub(r"[ \t\u00a0\u3000]+", " ", t)
     t = re.sub(r"\s+([!?.,…～~ๆ])", r"\1", t)                      # ไม่เว้นวรรคหน้า ! ? ... ๆ
-    t = re.sub(r"\.{4,}", "...", t)                                 # จุดไข่ปลายาวเกิน -> 3 จุด
-    t = re.sub(r"…{3,}", "……", t)
-    t = re.sub(r"([!?])\1{2,}", r"\1\1", t)                         # !!!! -> !!
+    t = re.sub(r"\.{3,}", "…", t)                                   # ... -> … ตัวเดียว (ไม่โดนตัดบรรทัดกลางจุดไข่ปลา)
     t = re.sub(r"ๆ{2,}", "ๆ", t)
-    t = re.sub(r"([\u0e00-\u0e7f])\1{3,}", r"\1\1\1", t)         # ลากเสียงยาวเกิน (เช่น ววววว) -> สูงสุด 3 ตัว
-    t = t.strip()
-    # ตัดเครื่องหมายคำพูดที่ครอบทั้งประโยคโดยไม่จำเป็น
-    for a, b in (('"', '"'), ("“", "”"), ("'", "'")):
-        if len(t) > 2 and t[0] == a and t[-1] == b and a not in t[1:-1] and b not in t[1:-1]:
-            t = t[1:-1].strip()
-            break
-    return t
+    return t.strip()
 
 
 class SpeechBubble(BaseModel):
@@ -148,10 +113,9 @@ class SpeechBubble(BaseModel):
 
 
 class PageTranslation(BaseModel):
-    # ลำดับฟิลด์สำคัญ: ให้ bubbles มาก่อน โมเดลจะเขียนกรอบแรกออกมาเลย ไม่ต้องรอเขียนแนวเรื่อง/ศัพท์ก่อน
-    bubbles: list[SpeechBubble]
     detected_genre: Optional[str] = None   # แนวเรื่อง เช่น "Murim", "Modern Action", "Fantasy"
-    new_glossary: list[str] = []           # ตัวละคร/ศัพท์ใหม่ที่เจอในหน้านี้ (เขียนหลังบับเบิล)
+    new_glossary: list[str] = []           # ตัวละคร/ศัพท์ใหม่ที่เจอในหน้านี้
+    bubbles: list[SpeechBubble]
 
 
 # --- ฟังก์ชันจัดการความจำแยกเรื่อง ---
@@ -347,20 +311,17 @@ async def call_gemini(contents):
 
 
 async def call_gemini_stream(contents):
-    """เปิดสตรีมและรอ chunk แรกเพื่อให้ error ช่วงต้น (404/429/503)
-    ยังถูกจัดการ/สลับรุ่นได้ก่อนส่ง HTTP response กลับไปยังผู้ใช้
-    คืน (ตัววนอ่าน chunk ที่เหลือ, chunk แรก, เวลาที่ได้รับ chunk แรก)"""
+    """เปิดสตรีมและรอ chunk แรกก่อน: error ช่วงต้น (404/429/503) จะถูกจัดการ/สลับรุ่นเหมือนเดิม
+    คืน (ตัววนอ่าน chunk ที่เหลือ, chunk แรก)"""
 
     async def invoke(model, config):
         stream = await client.aio.models.generate_content_stream(model=model, contents=contents, config=config)
         it = stream.__aiter__()
         try:
             first = await it.__anext__()
-            first_chunk_at = time.perf_counter()
         except StopAsyncIteration:
             first = None
-            first_chunk_at = None
-        return it, first, first_chunk_at
+        return it, first
 
     return await _call_with_fallback(invoke)
 
@@ -448,54 +409,30 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     if client is None:
         raise HTTPException(status_code=500, detail="เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Render")
 
-    # 1. โหลดเฉพาะภาพหลักก่อน เพื่อให้ตรวจ Cache ได้ทันทีโดยไม่ต้องรอภาพก่อนหน้า
-    # HTTP_CLIENT ถูกสร้างครั้งเดียวใน FastAPI lifespan และใช้ connection pool ร่วมกัน
-    http_client = HTTP_CLIENT
-    if http_client is None:
-        raise HTTPException(status_code=503, detail="HTTP client ยังเริ่มทำงานไม่สมบูรณ์ กรุณาลองใหม่")
+    # 1. โหลดรูปปัจจุบัน (และรูปก่อนหน้าถ้ามี)
+    async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as http_client:
+        main = await get_image(http_client, req.image_url, req.image_b64, req.image_mime, req.referer, True)
+        prev = await get_image(
+            http_client, req.prev_image_url, req.prev_image_b64, req.prev_image_mime, req.referer, False
+        )
 
-    main = await get_image(http_client, req.image_url, req.image_b64, req.image_mime, req.referer, True)
+    t_img = time.perf_counter()
     img_bytes, mime_type = main
     if mime_type not in SUPPORTED_MIMES:
         raise HTTPException(status_code=415, detail=f"Gemini ไม่รองรับไฟล์รูปชนิด {mime_type}")
 
-    # โหลด Memory ก่อนตรวจ Cache เพื่อไม่ใช้คำแปลเก่าที่สร้างจากบริบท/ศัพท์คนละชุด
-    mem = load_memory(req.series_id)
-    # Cache identity uses stable series/style context. Recent dialogue changes after
-    # every successful page, so including it would invalidate the same page immediately.
-    memory_fingerprint = json.dumps(
-        {"style_notes": STYLE_NOTES},
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    # ระบุภาพก่อนหน้าด้วย URL หรือ hash ของ base64 โดยไม่ต้องดาวน์โหลดก่อนตรวจ Cache
-    if req.prev_image_b64:
-        prev_identity = hashlib.sha1(req.prev_image_b64.encode("utf-8")).hexdigest()
-    else:
-        prev_identity = req.prev_image_url or "no-prev-image"
-    cache_payload = (
-        b"manhwa-prompt-v4\0"
-        + req.series_id.encode("utf-8", errors="replace")
-        + b"\0" + img_bytes
-        + b"\0" + prev_identity.encode("utf-8", errors="replace")
-        + b"\0" + memory_fingerprint.encode("utf-8")
-    )
-    cache_key = hashlib.sha256(cache_payload).hexdigest()
+    prev_bytes, prev_mime = prev if prev else (None, None)
+    if prev_mime and prev_mime not in SUPPORTED_MIMES:
+        prev_bytes = None
+
+    cache_key = hashlib.sha1(img_bytes).hexdigest()
     cached = RESULT_CACHE.get(cache_key)
     if cached:
         RESULT_CACHE.move_to_end(cache_key)
         return {"cached": PageTranslation.model_validate_json(cached), "cache_key": cache_key}
 
-    # 2. โหลดภาพก่อนหน้าเฉพาะ Cache miss; ไม่จำเป็นต้องบล็อกการโหลดภาพหลัก
-    prev = await get_image(
-        http_client, req.prev_image_url, req.prev_image_b64, req.prev_image_mime, req.referer, False
-    )
-    t_img = time.perf_counter()
-    prev_bytes, prev_mime = prev if prev else (None, None)
-    if prev_mime and prev_mime not in SUPPORTED_MIMES:
-        prev_bytes = None
-
-    # 3. โหลดความจำของเรื่องนี้ (โหลดไว้ก่อนหน้าเพื่อใช้ตรวจ Cache แล้ว)
+    # 2. โหลดความจำของเรื่องนี้
+    mem = load_memory(req.series_id)
     glossary_text = "\n".join(f"- {item}" for item in mem["glossary"][-40:]) or "ยังไม่มีข้อมูล"
     recent_text = "\n".join(mem["recent_dialogues"][-15:]) or "ยังไม่มีบทสนทนาก่อนหน้า"
 
@@ -518,17 +455,16 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 2. ดูหางกรอบคำพูดและหน้าตาตัวละครเพื่อระบุเพศ/อารมณ์ใน `speaker_desc` และเลือกสรรพนามใน `pronoun_style` ให้เข้ากับแนวเรื่อง (เช่น แนว Murim/แฟนตาซี ใช้ ข้า/เจ้า, แนวปัจจุบันใช้ ฉัน/นาย หรือ กู/มึง ตามความสนิท)
 3. แปลให้ได้ "น้ำหนักอารมณ์" เท่าต้นฉบับ: ถ้าตัวละครตะโกน โกรธ ประหม่า เขินอาย ประชด หรืออ้อน ต้องให้ความรู้สึกนั้นออกมาตรงๆ ไม่ลดความแรง ไม่ทำให้สุภาพหรือซอฟต์กว่าต้นฉบับ ไม่เติมคำสุภาพที่ต้นฉบับไม่มี และไม่ตัดความหมายทิ้ง ใช้ภาษาพูดของคนไทยจริงๆ มากกว่าภาษาเขียน อ่านลื่นตา ไม่แปลตรงตัวทื่อๆ
 4. ข้ามเสียงเอฟเฟกต์ (SFX) ขนาดใหญ่ที่เป็นส่วนหนึ่งของฉาก
-5. หากเจอชื่อตัวละครใหม่หรือศัพท์เฉพาะสำคัญที่ยังไม่มีในลิสต์ ให้เพิ่มใน `new_glossary` (ตอบท้ายสุด หลังรายการบับเบิลทั้งหมด) ในรูปแบบ "ชื่อ (เพศ, เรียกตัวเอง/เรียกอีกฝ่าย, ลักษณะการพูด/คำลงท้ายประจำตัว)" เขียนให้สั้น เพื่อให้หน้าถัดไปรักษาเสียงตัวละครได้ตรงกัน
+5. หากเจอชื่อตัวละครใหม่หรือศัพท์เฉพาะสำคัญที่ยังไม่มีในลิสต์ ให้เพิ่มใน `new_glossary` ในรูปแบบ "ชื่อ (เพศ, เรียกตัวเอง/เรียกอีกฝ่าย, ลักษณะการพูด/คำลงท้ายประจำตัว)" เขียนให้สั้น เพื่อให้หน้าถัดไปรักษาเสียงตัวละครได้ตรงกัน
 6. ระบุพิกัดกรอบคำพูดใน `box_2d` แบบ [ymin, xmin, ymax, xmax] (สเกล 0-1000)
-7. ให้ `box_2d` ครอบข้อความต้นฉบับทุกตัวอักษรในกรอบคำพูดนั้นให้ครบ โดยใช้กรอบสี่เหลี่ยมที่ "แนบชิดข้อความ" มีระยะเผื่อรอบข้อความเพียงเล็กน้อย (ประมาณ 1-2% ของขนาดภาพ) ห้ามขยายเต็มกรอบคำพูดโดยไม่จำเป็น และห้ามลามออกนอกขอบกรอบคำพูดไปทับภาพวาด/ฉากหลัง พิกัดต้องอิงภาพหลักจริงเท่านั้น
-8. คำแปลต้องพอใส่ลงในพื้นที่ข้อความเดิมได้ ให้ตัดคำฟุ่มเฟือยก่อน แต่ห้ามตัดสิ่งที่ข้อ 11-12 สั่งให้รักษาไว้เพื่อให้สั้น และไม่ต้องขึ้นบรรทัดใหม่เอง
+7. ให้ `box_2d` ครอบข้อความต้นฉบับทั้งหมดในกรอบคำพูดนั้นให้มิดทุกตัวอักษร แต่อย่าลามไปทับภาพวาดนอกกรอบ เพราะคำแปลจะถูกวางทับตรงกรอบนี้
+8. คำแปลต้องพอใส่ลงในกรอบเดิมได้ ให้ตัดคำฟุ่มเฟือยก่อน แต่ห้ามตัดสิ่งที่ข้อ 11-12 สั่งให้รักษาไว้เพื่อให้สั้น และไม่ต้องขึ้นบรรทัดใหม่เอง
 9. ถ้าข้อความในกรอบคำพูดเดียวกันเป็นประโยคเดียวกันแต่ถูกแบ่งเป็นหลายบรรทัดหรือหลายส่วน (เช่น คำท้ายประโยคที่ตัวอักษรจางหรือเล็กกว่า) ให้รวมเป็นรายการเดียว แปลเป็นประโยคต่อเนื่อง และให้ `box_2d` ครอบทุกบรรทัดนั้น ห้ามแยกเป็นหลายรายการ
 10. `box_2d` ของแต่ละรายการต้องไม่ทับกัน ถ้ากรอบคำพูดสองกรอบอยู่ใกล้กัน ให้แบ่งพิกัดตรงรอยต่อและอย่าล้ำเข้าไปในกรอบข้างเคียง
 11. รักษา "เสียงเฉพาะตัว" ของตัวละครให้สม่ำเสมอทุกหน้า: คำลงท้าย (ค่ะ/คะ/นะ/โว้ย/จ้ะ/ฮะ ฯลฯ), การเรียกตัวเองและอีกฝ่าย, นิสัยการพูด (ตะกุกตะกัก ลากเสียง พูดห้วน สุภาพเกินเหตุ เรียกตัวเองด้วยชื่อตัวเอง) ถ้ามีข้อมูลในลิสต์ตัวละครให้ยึดตามนั้น
 12. รักษาสิ่งที่สื่ออารมณ์ไว้: คำอุทาน เสียงตกใจ/สะดุ้ง/ถอนหายใจ (เช่น อะ เอ๊ะ หวา ฮึ), การลากเสียง, ประโยคที่พูดไม่จบหรือสะดุด (...), เครื่องหมายอย่าง ! ? … ～ ♪ และข้อความที่ตัวใหญ่/ตัวหนาเพื่อสื่อว่าตะโกน อย่าตัดทิ้งเพื่อให้กระชับ
 13. เลือกระดับภาษา (สุภาพ/กันเอง/ห้วน) จากความสัมพันธ์ระหว่างผู้พูดกับผู้ฟัง เช่น รุ่นพี่-รุ่นน้อง ครู-นักเรียน เพื่อนสนิท คนแปลกหน้า ไม่ใช้ระดับเดียวกันทุกคน
-14. `thai_text` ต้องเป็นข้อความล้วนบรรทัดเดียว ห้ามใส่ markdown, เครื่องหมายคำพูดครอบทั้งประโยค, วงเล็บอธิบาย หรือคำว่า "แปล:" และกระชับเท่าที่ความหมายกับอารมณ์ยังครบ เพราะต้องใส่ในกรอบเดิมด้วยตัวอักษรขนาดพอดีอ่านง่าย
-15. ถ้าเป็นแฟนเวิร์กของเกม/อนิเมะ/ซีรีส์ที่มีอยู่จริง (เช่น Genshin Impact, Blue Archive) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/สถานที่/ศัพท์ตามที่แฟนไทยหรือเกมฉบับไทยใช้ ถ้าไม่แน่ใจให้ทับศัพท์ให้สม่ำเสมอ และยึดลักษณะการพูดเฉพาะตัวของตัวละครในต้นฉบับเท่าที่แน่ใจ (เช่น Paimon เรียกตัวเองด้วยชื่อ) ห้ามเดาสิ่งที่ไม่รู้ ถ้าไม่รู้จักตัวละครให้ตีความจากภาพและบทสนทนา
+14. ถ้าเป็นแฟนเวิร์กของเกม/อนิเมะ/ซีรีส์ที่มีอยู่จริง (เช่น Genshin Impact, Blue Archive) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/สถานที่/ศัพท์ตามที่แฟนไทยหรือเกมฉบับไทยใช้ ถ้าไม่แน่ใจให้ทับศัพท์ให้สม่ำเสมอ และยึดลักษณะการพูดเฉพาะตัวของตัวละครในต้นฉบับเท่าที่แน่ใจ (เช่น Paimon เรียกตัวเองด้วยชื่อ) ห้ามเดาสิ่งที่ไม่รู้ ถ้าไม่รู้จักตัวละครให้ตีความจากภาพและบทสนทนา
 """
 
     contents = []
@@ -632,7 +568,7 @@ async def translate_stream(req: TranslateRequest):
         return StreamingResponse(cached_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
 
     t_gem0 = time.perf_counter()
-    it, first, t_first_chunk = await call_gemini_stream(prep["contents"])
+    it, first = await call_gemini_stream(prep["contents"])
     model_used = working_model
 
     async def event_stream():
@@ -679,29 +615,10 @@ async def translate_stream(req: TranslateRequest):
             return
 
         t_end = time.perf_counter()
-        first_chunk_ms = int((t_first_chunk - t_gem0) * 1000) if t_first_chunk else None
-        first_bubble_ms = int((t_first - t_gem0) * 1000) if t_first else None
-        bubble_after_chunk_ms = (
-            int((t_first - t_first_chunk) * 1000)
-            if t_first and t_first_chunk else None
-        )
+        first_ms = int((t_first - t_gem0) * 1000) if t_first else None
         total_ms = int((t_end - t_gem0) * 1000)
         img_ms = int((prep["t_img"] - prep["t_start"]) * 1000)
-        print(
-            f"[timing] stream img={img_ms}ms "
-            f"gemini_first_chunk={first_chunk_ms}ms "
-            f"first_complete_bubble={first_bubble_ms}ms "
-            f"bubble_after_chunk={bubble_after_chunk_ms}ms "
-            f"total_translation={total_ms}ms "
-            f"model={model_used} in={prep['img_kb']}KB"
-        )
-        yield ndjson({
-            "t": "done",
-            "first_ms": first_bubble_ms,  # คงชื่อเดิมไว้เพื่อ backward compatibility กับ userscript
-            "first_chunk_ms": first_chunk_ms,
-            "first_complete_bubble_ms": first_bubble_ms,
-            "total_ms": total_ms,
-            "img_ms": img_ms,
-        })
+        print(f"[timing] stream img={img_ms}ms first_bubble={first_ms}ms total={total_ms}ms model={model_used} in={prep['img_kb']}KB")
+        yield ndjson({"t": "done", "first_ms": first_ms, "total_ms": total_ms, "img_ms": img_ms, "model": model_used})
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)

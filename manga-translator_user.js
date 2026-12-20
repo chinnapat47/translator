@@ -719,6 +719,7 @@
 
       const box = document.createElement('div');
       box.dataset.mtcBox = '1';
+      box.lang = 'th'; // ให้เบราว์เซอร์ตัดบรรทัดตามขอบคำไทย
       const inner = document.createElement('span');
       inner.textContent = b.thai_text;
       Object.assign(inner.style, { display: 'block', maxWidth: '100%' });
