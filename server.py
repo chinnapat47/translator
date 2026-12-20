@@ -650,6 +650,3 @@ async def translate_stream(req: TranslateRequest):
         yield ndjson({"t": "done", "first_ms": first_ms, "total_ms": total_ms, "img_ms": img_ms, "model": model_used})
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers=STREAM_HEADERS)
-
-
-อย่าลืมแก้ฟังก์ชัน `getSeriesId()` ใน `manga-translator_user.js` ตามข้อ 4 ด้วยนะครับ ไม่งั้นความจำที่เพิ่มใน `server.py` จะรีเซ็ตทุกครั้งที่เปลี่ยนหน้าบนเว็บโดจิน[cite: 2]
