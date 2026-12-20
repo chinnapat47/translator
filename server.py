@@ -44,7 +44,9 @@ MODEL_CANDIDATES = [
     )
     if m
 ]
-working_model: Optional[str] = None
+working_model: Optional[str] = None   # ไว้แสดงในหน้า health/log เท่านั้น ไม่ใช้เลือกลำดับรุ่น
+# ระดับการคิดของตระกูล gemini-3: low (เร็ว) / medium (แม่นขึ้น ช้าลง) / high ตั้งผ่าน env THINKING_LEVEL บน Render
+THINKING_LEVEL = os.environ.get("THINKING_LEVEL", "low").strip().upper()
 # โมเดลที่โควต้าเต็มจะถูกพักไว้ชั่วคราว (ไม่ยิงซ้ำให้เสียเวลา): model -> (เวลาที่พักถึง, "daily"/"minute")
 model_cooldown: dict = {}
 DAILY_COOLDOWN_S = 1200   # โควต้ารายวัน: ลองใหม่ทุก ~20 นาที เผื่อรีเซ็ตแล้ว
@@ -66,7 +68,6 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 SUPPORTED_MIMES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
-GENERIC_GENRES = {"unknown", "manga", "manhwa", "doujinshi", "fantasy", "romance", "action"}
 
 
 # --- Schema ข้อมูลเข้า/ออก ---
@@ -83,13 +84,14 @@ class TranslateRequest(BaseModel):
 
 class SpeechBubble(BaseModel):
     box_2d: list[float]     # [ymin, xmin, ymax, xmax] สเกล 0-1000
+    source_text: str        # ข้อความต้นฉบับที่อ่านได้ในกรอบนี้ (ถอดก่อนแปล)
     speaker_desc: str       # เช่น "ชายผมดำ", "หญิงชุดนักเรียน", "กล่องบรรยาย"
     pronoun_style: str      # เช่น "ฉัน/นาย", "ข้า/เจ้า", "ผม/คุณ"
     thai_text: str          # คำแปลภาษาไทย
 
 
 class PageTranslation(BaseModel):
-    detected_genre: Optional[str] = None   # แนวเรื่องหรือชื่อเรื่องต้นฉบับ เช่น "Murim", "Genshin Impact"
+    detected_genre: Optional[str] = None   # แนวเรื่อง เช่น "Murim", "Modern Action", "Fantasy"
     new_glossary: list[str] = []           # ตัวละคร/ศัพท์ใหม่ที่เจอในหน้านี้
     bubbles: list[SpeechBubble]
 
@@ -200,9 +202,9 @@ async def _call_with_fallback(invoke):
     """
     global working_model
     now = time.monotonic()
-    ordered = ([working_model] if working_model else []) + [
-        m for m in MODEL_CANDIDATES if m != working_model
-    ]
+    # ลำดับความสำคัญคงที่ (ตัวเก่งสุดก่อน) ข้ามเฉพาะรุ่นที่พักโควต้าอยู่
+    # ห้ามเอารุ่นที่เพิ่งสำเร็จไปไว้หน้าสุด ไม่งั้นพอตกไปรุ่น lite ครั้งเดียวจะค้างอยู่รุ่นนั้นตลอด
+    ordered = list(MODEL_CANDIDATES)
     ready = [m for m in ordered if model_cooldown.get(m, (0, ""))[0] <= now]
 
     if not ready:
@@ -248,7 +250,8 @@ async def _call_with_fallback(invoke):
                     # ค่าเริ่มต้นของตระกูล 3 คือคิดระดับ medium ซึ่งช้า งานอ่านแล้วแปลใช้ low พอ
                     # (LOW รองรับทุกรุ่น; MINIMAL ใช้กับ 3.7/3.8 ไม่ได้)
                     if use_thinking:
-                        cfg["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+                        level = getattr(types.ThinkingLevel, THINKING_LEVEL, types.ThinkingLevel.LOW)
+                        cfg["thinking_config"] = types.ThinkingConfig(thinking_level=level)
                 else:
                     cfg["temperature"] = 0.25
                 result = await invoke(model, types.GenerateContentConfig(**cfg))
@@ -433,9 +436,9 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     glossary_text = "\n".join(f"- {item}" for item in mem["glossary"][-40:]) or "ยังไม่มีข้อมูล"
     recent_text = "\n".join(mem["recent_dialogues"][-15:]) or "ยังไม่มีบทสนทนาก่อนหน้า"
 
-    # 3. สร้าง Prompt พร้อมบริบท (โครง 9 ข้อเดิมที่แม่นยำ + บริบทเกม/แนวผู้ใหญ่แบบกระชับ)
+    # 3. สร้าง Prompt พร้อมบริบท 
     prompt = f"""
-คุณคือนักแปล Manhwa / Manga / Doujinshi มืออาชีพที่แปลจากภาษาอังกฤษ/ญี่ปุ่น เป็นภาษาไทยให้เป็นธรรมชาติ
+คุณคือนักแปล Manhwa / Manga มืออาชีพที่แปลจากภาษาอังกฤษ/ญี่ปุ่น เป็นภาษาไทยให้เป็นธรรมชาติ
 
 [ข้อมูลเรื่องนี้]
 - แนวเรื่อง (Genre): {mem['genre']}
@@ -448,15 +451,17 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 [คำสั่ง]
 1. แปลเฉพาะข้อความที่อยู่ใน "ภาพหลัก (ภาพสุดท้าย)" เท่านั้น หากมีภาพก่อนหน้าแนบมา ให้ใช้ดูหน้าตาตัวละครและบริบทต่อเนื่องเท่านั้น ห้ามดึงพิกัดจากภาพก่อนหน้า
 2. ดูหางกรอบคำพูดและหน้าตาตัวละครเพื่อระบุเพศ/อารมณ์ใน `speaker_desc` และเลือกสรรพนามใน `pronoun_style` ให้เข้ากับแนวเรื่อง (เช่น แนว Murim/แฟนตาซี ใช้ ข้า/เจ้า, แนวปัจจุบันใช้ ฉัน/นาย หรือ กู/มึง ตามความสนิท)
-3. แปลเป็นไทยให้ได้อารมณ์การ์ตูน กระชับ อ่านลื่นตา ไม่แปลตรงตัวทื่อๆ
+3. แปลเป็นไทยให้ได้อารมณ์การ์ตูน อ่านลื่นตา ไม่แปลตรงตัวทื่อๆ แต่ต้องครบทุกความหมายของต้นฉบับ ห้ามตัดคำอุทาน คำขอร้อง หรือคำลงท้าย (เช่น ได้โปรด, ค่ะ/ครับ, นะ) และคงสัญลักษณ์ในประโยค เช่น ♡ ♪ ! ? ไว้
 4. ข้ามเสียงเอฟเฟกต์ (SFX) ขนาดใหญ่ที่เป็นส่วนหนึ่งของฉาก
 5. หากเจอชื่อตัวละครใหม่หรือศัพท์เฉพาะสำคัญที่ยังไม่มีในลิสต์ ให้เพิ่มใน `new_glossary` ในรูปแบบ "ชื่อ (เพศ, บทบาท/สรรพนาม)"
 6. ระบุพิกัดกรอบคำพูดใน `box_2d` แบบ [ymin, xmin, ymax, xmax] (สเกล 0-1000)
 7. ให้ `box_2d` ครอบข้อความต้นฉบับทั้งหมดในกรอบคำพูดนั้นให้มิดทุกตัวอักษร แต่อย่าลามไปทับภาพวาดนอกกรอบ เพราะคำแปลจะถูกวางทับตรงกรอบนี้
-8. คำแปลต้องกระชับพอใส่ลงในกรอบเดิมได้ ตัดคำฟุ่มเฟือย และไม่ต้องขึ้นบรรทัดใหม่เอง
+8. เลือกคำให้สั้นพอใส่ลงในกรอบเดิมได้ โดยไม่ทำให้ความหมายหาย และไม่ต้องขึ้นบรรทัดใหม่เอง
 9. ถ้าข้อความในกรอบคำพูดเดียวกันเป็นประโยคเดียวกันแต่ถูกแบ่งเป็นหลายบรรทัดหรือหลายส่วน (เช่น คำท้ายประโยคที่ตัวอักษรจางหรือเล็กกว่า) ให้รวมเป็นรายการเดียว แปลเป็นประโยคต่อเนื่อง และให้ `box_2d` ครอบทุกบรรทัดนั้น ห้ามแยกเป็นหลายรายการ
-10. ถ้าเป็นแฟนเวิร์ก/โดจินจากเกมหรืออนิเมะ (เช่น Genshin Impact) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/ศัพท์ตามฉบับไทย และยึดนิสัยการพูดตามต้นฉบับเท่าที่แน่ใจ
-11. ถ้าเจอคำสแลง คำสองแง่สองง่าม หรือบทสนทนาแนวผู้ใหญ่ ให้แปลตรงไปตรงมาตามความหมายและอารมณ์ของฉากนั้นด้วยภาษาพูดคนไทย ห้ามเลี่ยงหรือทำให้สุภาพลงกว่าต้นฉบับ
+10. ก่อนแปลทุกกรอบ ให้ถอดข้อความต้นฉบับที่เห็นจริงลงใน `source_text` ให้ตรงตามภาพก่อน แล้วค่อยแปลจากข้อความนั้นเท่านั้น ห้ามเดาเนื้อหาที่อ่านไม่ออกให้เป็นเรื่องอื่น ถ้าตัวอักษรเล็กหรือเบลอ ให้อนุมานจากบริบทของฉากอย่างระมัดระวัง
+11. ข้อความภาษาอังกฤษหรือภาษาอื่นที่เป็นบทพูดหรือคำบรรยาย (รวมถึงตัวอักษรแต่งหรือตัวอักษรเล็กในพื้นหลัง) ต้องแปลเป็นไทยด้วย ห้ามทิ้งไว้เป็นภาษาเดิม ยกเว้นเสียงเอฟเฟกต์ตามข้อ 4
+12. ชื่อตัวละครและศัพท์เฉพาะ: ใช้ตามที่เขียนในภาพหรือใน glossary ที่ให้ไว้เท่านั้น ถ้าไม่แน่ใจให้ทับศัพท์ตามที่เห็น ห้ามเดาจากความรู้นอกภาพ และใช้ชื่อเดิมให้สม่ำเสมอทุกกรอบ
+13. ถ้ามีคำสแลง คำสองแง่สองง่าม หรือบทสนทนาแนวผู้ใหญ่ ให้แปลตามความหมายและน้ำเสียงจริงของต้นฉบับด้วยภาษาพูดคนไทย ไม่ต้องทำให้สุภาพขึ้นหรือหยาบขึ้นกว่าเดิม
 """
 
     contents = []
@@ -495,11 +500,8 @@ async def finalize_translation(series_id: str, cache_key: str, result: PageTrans
     try:
         async with memory_lock:
             mem = load_memory(series_id)
-            if result.detected_genre:
-                cur_g = mem["genre"].lower()
-                new_g = result.detected_genre.lower()
-                if (cur_g in GENERIC_GENRES and new_g not in GENERIC_GENRES) or mem["genre"] == "Unknown":
-                    mem["genre"] = result.detected_genre
+            if result.detected_genre and mem["genre"] == "Unknown":
+                mem["genre"] = result.detected_genre
 
             for entry in result.new_glossary:
                 if entry not in mem["glossary"]:
