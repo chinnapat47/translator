@@ -29,7 +29,7 @@
   const MAX_UPLOAD_WIDTH = 1000;     // ย่อรูปก่อนส่ง ให้ส่งเร็วและไม่เกินขนาดที่เซิร์ฟเวอร์รับ
   const MAX_CANVAS_PIXELS = 16000000; // ขีดจำกัด canvas ของ iOS Safari
   const REQUEST_TIMEOUT = 120000;    // Render ฟรีตื่นจากหลับได้นานถึง ~1 นาที
-  const CACHE_PREFIX = 'mtc2:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
+  const CACHE_PREFIX = 'mtc3:';      // แคชคำแปลในเครื่อง (อ่านซ้ำแล้วขึ้นทันที ไม่เสียโควต้า)
 
   let isEnabled = false;
   const processedImages = new WeakSet();
@@ -487,9 +487,11 @@
 
   // ---------- สีพื้นกรอบคำพูด (ให้คำแปลกลืนกับภาพ) ----------
 
-  // หาสีที่พบมากที่สุดในกรอบ (ตัวอักษรเดิมเป็นส่วนน้อย จึงได้สีพื้นของกรอบ)
+  // ประเมินสีพื้นจาก "ขอบด้านใน" ของกรอบแทนการสุ่มทั้งกรอบ
+  // ช่วยลดโอกาสนำสีตัวอักษรเดิมมาปนเป็นสีพื้น โดยไม่ต้องใช้ API เพิ่ม
   function sampleBox(canvas, box) {
     try {
+      if (!canvas || !Array.isArray(box) || box.length !== 4) return null;
       const cw = canvas.width;
       const ch = canvas.height;
       const ys = [Number(box[0]), Number(box[2])].sort((a, b) => a - b);
@@ -500,16 +502,24 @@
       const y1 = Math.min(ch, Math.ceil((ys[1] / 1000) * ch));
       const w = x1 - x0;
       const h = y1 - y0;
-      if (!(w >= 2 && h >= 2)) return null;
+      if (!(w >= 3 && h >= 3)) return null;
+
       const data = canvas.getContext('2d').getImageData(x0, y0, w, h).data;
-      const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4000)));
+      const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 6000)));
+      const bandX = Math.max(1, Math.floor(w * 0.18));
+      const bandY = Math.max(1, Math.floor(h * 0.18));
       const buckets = new Map();
+
+      // เก็บตัวอย่างจากขอบบน/ล่าง/ซ้าย/ขวา ไม่เน้นกลางกรอบที่มีตัวอักษร
       for (let y = 0; y < h; y += step) {
         for (let x = 0; x < w; x += step) {
+          const inEdge = y < bandY || y >= h - bandY || x < bandX || x >= w - bandX;
+          if (!inEdge) continue;
           const i = (y * w + x) * 4;
           const r = data[i];
           const g = data[i + 1];
           const b = data[i + 2];
+          // แบ่งสีเป็นช่วงละ 16 ระดับ เพื่อรวมสีที่ใกล้เคียงกันจาก JPEG
           const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
           let e = buckets.get(key);
           if (!e) {
@@ -522,11 +532,12 @@
           e.b += b;
         }
       }
+
       let best = null;
       buckets.forEach((e) => {
         if (!best || e.c > best.c) best = e;
       });
-      if (!best) return null;
+      if (!best || !best.c) return null;
       const r = Math.round(best.r / best.c);
       const g = Math.round(best.g / best.c);
       const b = Math.round(best.b / best.c);
@@ -687,9 +698,11 @@
       const bx = b.box_2d;
       if (!Array.isArray(bx) || bx.length !== 4 || !b.thai_text) return;
       const nums = bx.map(Number);
-      if (nums.some(Number.isNaN)) return;
+      if (nums.some((n) => !Number.isFinite(n) || n < 0 || n > 1000)) return;
       const ys = [nums[0], nums[2]].sort((a, c) => a - c);
       const xs = [nums[1], nums[3]].sort((a, c) => a - c);
+      // กรอบที่แคบ/สูงเป็นศูนย์มักเป็นพิกัดผิดพลาดจากโมเดล
+      if (xs[1] - xs[0] < 3 || ys[1] - ys[0] < 3) return;
       const left = Math.max(0, xs[0] / 10 - padX);
       const top = Math.max(0, ys[0] / 10 - padY);
       const right = Math.min(100, xs[1] / 10 + padX);
