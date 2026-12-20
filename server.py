@@ -64,8 +64,8 @@ memory_lock = asyncio.Lock()
 RESULT_CACHE: "OrderedDict[str, str]" = OrderedDict()
 RESULT_CACHE_MAX = 300
 # เปลี่ยนค่านี้ทุกครั้งที่แก้หลักการแปล เพื่อไม่ให้ผลแปลจาก Prompt เก่าถูกนำกลับมาใช้
-TRANSLATION_PROMPT_VERSION = "manga-th-localization-v7-natural-expletive-register"
-VOICE_PROFILE_VERSION = "directed-pronoun-lock-v1"
+TRANSLATION_PROMPT_VERSION = "manga-th-localization-v8-gender-guard"
+VOICE_PROFILE_VERSION = "directed-pronoun-lock-v2"
 
 BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -157,11 +157,26 @@ def apply_fixes(text: str, pairs: list) -> str:
     return text
 
 
+_NAAI_RE = re.compile(
+    r"นาย(?![\u0E30-\u0E3A\u0E47-\u0E4E]"           # ตามด้วยสระ/วรรณยุกต์ = เป็นส่วนของคำอื่น เช่น สเนซนาย่า
+    r"|พล|กรัฐ|กฯ|หน้า|จ้าง|ทหาร|ตำรวจ|แพทย์|ทุน|ท้าย|ช่าง|ห้าง|อำเภอ|ธนาคาร|เรือ|ประตู|สถานี|เวร|ด่าน)"
+)
+
+
+def guard_pronouns(b: "SpeechBubble") -> None:
+    """ผู้ฟังเป็นผู้หญิงแต่โมเดลเผลอใช้ "นาย" -> เปลี่ยนเป็น "คุณ" (กันพลาดแบบแน่นอน ไม่ต้องหวังให้โมเดลจำ)"""
+    if (b.addressee_gender or "").strip() == "หญิง" and "นาย" in b.thai_text:
+        b.thai_text = _NAAI_RE.sub("คุณ", b.thai_text)
+
+
+def fix_bubble(b: "SpeechBubble", pairs: list) -> None:
+    b.thai_text = apply_fixes(b.thai_text, pairs)
+    guard_pronouns(b)
+
+
 def fix_result(result: "PageTranslation", pairs: list) -> None:
-    if not pairs:
-        return
     for b in result.bubbles:
-        b.thai_text = apply_fixes(b.thai_text, pairs)
+        fix_bubble(b, pairs)
 
 
 def entry_key(entry: str) -> str:
@@ -185,7 +200,9 @@ class SpeechBubble(BaseModel):
     box_2d: list[float]        # [ymin, xmin, ymax, xmax] สเกล 0-1000
     source_text: str           # ข้อความต้นฉบับที่อ่านได้ในกรอบนี้ (ถอดก่อนแปล)
     speaker_desc: str          # ตัวตน/ลักษณะผู้พูด ใช้ชื่อถ้าทราบ มิฉะนั้นใช้คำบรรยายที่คงที่
+    speaker_gender: str        # "ชาย" / "หญิง" / "ไม่ทราบ" (ดูจากภาพเป็นหลัก)
     addressee_desc: str        # ผู้ฟังที่ผู้พูดกำลังพูดด้วย หรือ "ไม่ทราบผู้ฟัง" / "ไม่มีผู้ฟังเฉพาะ"
+    addressee_gender: str      # "ชาย" / "หญิง" / "ไม่ทราบ" (ดูจากภาพเป็นหลัก)
     pronoun_style: str         # แยกทิศทาง เช่น "แทนตัวเอง=ฉัน; เรียกผู้ฟัง=คุณ"
     thai_text: str             # คำแปลภาษาไทย
 
@@ -561,6 +578,9 @@ async def prepare_translation(req: TranslateRequest) -> dict:
             # โปรไฟล์จากรุ่นก่อนอาจจำคำเรียกที่แกว่งไว้แล้ว จึงเริ่มล็อกใหม่หนึ่งครั้ง
             # เก็บ recent_dialogues และ glossary เดิมไว้ ไม่ล้างบริบทของเรื่องทั้งหมด
             mem["voice_profiles"] = {}
+            mem["recent_dialogues"] = [
+                l for l in mem.get("recent_dialogues", []) if "เรียกผู้ฟัง=นาย" not in l
+            ]
             mem["voice_profile_version"] = VOICE_PROFILE_VERSION
             save_memory(req.series_id, mem)
     c_names = curated_names(curated)
@@ -593,7 +613,7 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 - แยกการเลือกคำ 2 ทิศทางออกจากกันเสมอ: (ก) ผู้พูดใช้คำใดแทนตัวเอง และ (ข) ผู้พูดใช้คำใดเรียกผู้ฟัง ทั้งสองอย่างไม่จำเป็นต้องเป็นคู่สมมาตรหรือเหมือนกันเมื่อสลับคนพูด
 - ตัวอย่าง: A อาจแทนตัวเองว่า "ฉัน" และเรียก B ว่า "คุณ" แต่เมื่อ B พูดกลับ B อาจแทนตัวเองว่า "ผม" และเรียก A ว่า "เธอ" ได้ ห้ามบังคับให้คำเรียกขานของทั้งสองฝ่ายสะท้อนกันโดยอัตโนมัติ
 - พิจารณาระยะห่าง ความสุภาพ อายุ/สถานะที่มีหลักฐาน บุคลิก ความสัมพันธ์ และอารมณ์ในฉากประกอบกัน คำว่า "คุณ", "เธอ", "นาย", ชื่อเฉพาะ หรือการละสรรพนามมีหน้าที่และน้ำเสียงต่างกัน อย่าใช้แทนกันแบบสุ่ม: "คุณ" มักรักษาระยะหรือให้เกียรติ, "เธอ" มักใช้กับผู้ที่มีความคุ้นเคยหรือในน้ำเสียงแบบงานแปลการ์ตูน, "นาย" ใช้เมื่อบุคลิกและความสัมพันธ์รองรับ ไม่ใช่เพียงเพราะต้นฉบับใช้ you
-- อย่าตั้ง "เธอ" เป็นค่าเริ่มต้นของคำว่า you และอย่าตั้ง "ฉัน" เป็นคำแทนตัวเองของทุกคนโดยอัตโนมัติ พิจารณา "ผม", "ฉัน", "ดิฉัน", "ข้า", "เรา", ชื่อของตนเอง หรือการละสรรพนามตามบุคลิกและหลักฐานของตัวละคร โดยไม่ยึดเพศจากภาพเพียงอย่างเดียว
+- อย่าตั้ง "เธอ" เป็นค่าเริ่มต้นของคำว่า you และอย่าตั้ง "ฉัน" เป็นคำแทนตัวเองของทุกคนโดยอัตโนมัติ พิจารณา "ผม", "ฉัน", "ดิฉัน", "ข้า", "เรา", ชื่อของตนเอง หรือการละสรรพนามตามบุคลิกและหลักฐานของตัวละคร โดยใช้เพศที่เห็นจากภาพเป็นหลักฐานหลักร่วมกับบุคลิก และต้องไม่ขัดกับเพศของผู้พูด/ผู้ฟังที่ระบุใน `speaker_gender`/`addressee_gender`
 - หากผู้พูดคนเดิมพูดกับผู้ฟังคนเดิม ให้รักษารูปแบบการเรียกขานจากบริบทก่อนหน้าอย่างเคร่งครัด อย่าเลือกคำแทนผู้ฟังใหม่ทุกประโยคเพียงเพราะสำนวนหรืออารมณ์เปลี่ยนไป
 - รูปแบบใน [รูปแบบการเรียกขานที่เคยพบในคู่สนทนาเดิม] เป็นข้อกำหนดหลักสำหรับคู่สนทนาที่ตรงกัน ไม่ใช่เพียงคำแนะนำ หาก A→B เคยใช้ "เรียกผู้ฟัง=คุณ" ให้ใช้ "คุณ" ต่อไป (หรือเว้นสรรพนามได้เมื่อภาษาไทยลื่นกว่า) ห้ามเปลี่ยนเป็น "เธอ" หรือ "นาย" เอง ส่วน B→A สามารถมีรูปแบบอีกแบบได้โดยอิสระ
 - สำหรับภาพปัจจุบัน ให้กำหนดรูปแบบการเรียกขานของแต่ละคู่ผู้พูด→ผู้ฟังให้เสร็จก่อนเริ่มแปล แล้วใช้รูปแบบเดิมให้ครบทุกกรอบในภาพ ห้ามให้แต่ละกรอบตัดสินใจสรรพนามใหม่แยกจากกัน
@@ -679,6 +699,7 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 15. ตรวจคำแปลทีละกรอบและตรวจซ้ำทั้งหน้าว่าคู่สนทนาเดิมใช้คำแทนตัวเอง/คำเรียกผู้ฟังสม่ำเสมอหรือไม่ โดยเฉพาะภายในประโยคเดียวกัน ห้ามมีรูปแบบอย่าง "อย่างที่เธอได้ยิน... ถ้าคุณช่วย..." หากเป็นผู้ฟังคนเดียวกัน ให้แก้ให้เหลือรูปแบบเดียว
 16. ตรวจทานสองรอบก่อนส่ง: รอบแรกตรวจว่าความหมายและเจตนาตรงต้นฉบับ; รอบสองอ่านภาษาไทยล้วนเพื่อตรวจความเป็นธรรมชาติของบทพูด โดยเฉพาะคำอุทาน คำชม คำถาม สำนวน คำสบถ และบทพูดในฉากโรแมนติก/ผู้ใหญ่ หากฟังเหมือนแปลตรงตัวหรือกลายเป็นภาษาหยาบร่วมสมัยเกินโทนการ์ตูน ให้เรียบเรียงใหม่โดยไม่เพิ่มหรือลดความหมาย ตรวจเป็นพิเศษว่า "วะ/ว่ะ", "เว้ย/โว้ย", "แม่ง", "โคตร" และคำด่าต่าง ๆ มีหลักฐานจากต้นฉบับรองรับจริงหรือไม่ ทั้งหมดทำภายในการสร้างคำตอบครั้งเดิม ไม่ต้องเรียกโมเดลเพิ่ม
 17. ในฉากผู้ใหญ่ ให้ตรวจคำที่มีความหมายหลายแบบเป็นพิเศษ เช่น come/came, finish, get off และสำนวนญี่ปุ่นที่อาจสื่อถึงการถึงจุดสุดยอด ตรวจจากเหตุการณ์ในภาพและบทสนทนาต่อเนื่องก่อนเลือกคำไทย ห้ามใช้คำว่า "มาแล้ว" เมื่อความหมายจริงคือถึงจุดสุดยอด และห้ามใช้ "เสร็จ/แตก" เมื่อความหมายจริงคือเดินทางมาถึงหรือทำงานเสร็จ
+18. ก่อนเลือกสรรพนาม ให้ระบุเพศของผู้พูดและผู้ฟังจากภาพ (หน้าตา ทรงผม ชุด หางกรอบคำพูด หรือชื่อใน glossary) ลงใน `speaker_gender` และ `addressee_gender` เป็น ชาย / หญิง / ไม่ทราบ ห้ามเดาเพศจากน้ำเสียงอย่างเดียว คำว่า "นาย" ใช้เรียกผู้ฟังที่เป็นผู้ชายเท่านั้น ห้ามใช้เรียกผู้ฟังหญิง หรือผู้ฟังที่ไม่ทราบเพศ ถ้าผู้ฟังเป็นหญิงให้ใช้ "คุณ" (ให้เกียรติ/ห่างๆ) "เธอ" (สนิท) หรือเรียกชื่อ และเลือกแบบเดียวตลอดทั้งกรอบ
 
 [รูปแบบผลลัพธ์]
 ส่งคืนเฉพาะ JSON ตาม schema ที่กำหนด ห้ามใส่คำอธิบายหรือ Markdown นอก JSON
@@ -742,6 +763,7 @@ async def finalize_translation(series_id: str, cache_key: str, result: PageTrans
                 translated = (b.thai_text or "").replace("\n", " ").strip()
                 speaker = (b.speaker_desc or "ไม่ทราบผู้พูด").strip()
                 addressee = (b.addressee_desc or "ไม่ทราบผู้ฟัง").strip()
+                addressee_gender = (b.addressee_gender or "").strip()
                 voice = (b.pronoun_style or "ไม่ระบุ").strip()
                 pair_key = f"{speaker} → {addressee}"
 
@@ -752,6 +774,8 @@ async def finalize_translation(series_id: str, cache_key: str, result: PageTrans
                     and addressee not in {"ไม่ทราบผู้ฟัง", "ไม่มีผู้ฟังเฉพาะ"}
                     and "แทนตัวเอง=" in canonical_voice
                     and "เรียกผู้ฟัง=" in canonical_voice
+                    and not (addressee_gender == "หญิง" and "เรียกผู้ฟัง=นาย" in canonical_voice)
+                    and not (addressee_gender in {"", "ไม่ทราบ"} and "เรียกผู้ฟัง=นาย" in canonical_voice)
                 ):
                     page_profiles.setdefault(pair_key, canonical_voice)
                     if pair_key not in profiles:
@@ -862,7 +886,7 @@ async def translate_stream(req: TranslateRequest):
                         b = SpeechBubble.model_validate(raw)
                     except ValidationError:
                         continue
-                    b.thai_text = apply_fixes(b.thai_text, prep["fix_pairs"])
+                    fix_bubble(b, prep["fix_pairs"])
                     if t_first is None:
                         t_first = time.perf_counter()
                     yield ndjson({"t": "bubble", "b": b.model_dump()})
