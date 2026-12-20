@@ -5,6 +5,7 @@ import base64
 import asyncio
 import hashlib
 import time
+from contextlib import asynccontextmanager
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -19,7 +20,26 @@ from google import genai
 from google.genai import types
 from google.genai import errors as genai_errors
 
-app = FastAPI()
+# ใช้ HTTP connection pool ร่วมกันทุก request ลดต้นทุนการเปิด TCP/TLS connection ซ้ำ
+HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global HTTP_CLIENT
+    HTTP_CLIENT = httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=httpx.Timeout(25.0, connect=10.0),
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+    )
+    try:
+        yield
+    finally:
+        await HTTP_CLIENT.aclose()
+        HTTP_CLIENT = None
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -40,11 +60,9 @@ MODEL_CANDIDATES = [
         [
             *_env_models,
             os.environ.get("GEMINI_MODEL"),
-            # ทดลองความเร็ว: log เดิมของ 3.7-flash ช้า ~50 วินาทีกว่าจะได้บับเบิลแรก เลยลอง 3.5 ก่อน
-            # ถ้าอยากกลับไปให้ 3.7 มาก่อน ให้สลับบรรทัดนี้ หรือตั้ง GEMINI_MODEL บน Render
-            "gemini-3.5-flash",
             "gemini-3.7-flash",
             "gemini-3.6-flash",
+            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",  # เร็วและโควต้าแยก ใช้เป็นตัวสำรองสุดท้าย
         ]
     )
@@ -394,30 +412,54 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     if client is None:
         raise HTTPException(status_code=500, detail="เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Render")
 
-    # 1. โหลดรูปปัจจุบัน (และรูปก่อนหน้าถ้ามี)
-    async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as http_client:
-        main = await get_image(http_client, req.image_url, req.image_b64, req.image_mime, req.referer, True)
-        prev = await get_image(
-            http_client, req.prev_image_url, req.prev_image_b64, req.prev_image_mime, req.referer, False
-        )
+    # 1. โหลดเฉพาะภาพหลักก่อน เพื่อให้ตรวจ Cache ได้ทันทีโดยไม่ต้องรอภาพก่อนหน้า
+    # HTTP_CLIENT ถูกสร้างครั้งเดียวใน FastAPI lifespan และใช้ connection pool ร่วมกัน
+    http_client = HTTP_CLIENT
+    if http_client is None:
+        raise HTTPException(status_code=503, detail="HTTP client ยังเริ่มทำงานไม่สมบูรณ์ กรุณาลองใหม่")
 
-    t_img = time.perf_counter()
+    main = await get_image(http_client, req.image_url, req.image_b64, req.image_mime, req.referer, True)
     img_bytes, mime_type = main
     if mime_type not in SUPPORTED_MIMES:
         raise HTTPException(status_code=415, detail=f"Gemini ไม่รองรับไฟล์รูปชนิด {mime_type}")
 
-    prev_bytes, prev_mime = prev if prev else (None, None)
-    if prev_mime and prev_mime not in SUPPORTED_MIMES:
-        prev_bytes = None
-
-    cache_key = hashlib.sha1(img_bytes).hexdigest()
+    # โหลด Memory ก่อนตรวจ Cache เพื่อไม่ใช้คำแปลเก่าที่สร้างจากบริบท/ศัพท์คนละชุด
+    mem = load_memory(req.series_id)
+    # Cache identity uses stable series/style context. Recent dialogue changes after
+    # every successful page, so including it would invalidate the same page immediately.
+    memory_fingerprint = json.dumps(
+        {"style_notes": STYLE_NOTES},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    # ระบุภาพก่อนหน้าด้วย URL หรือ hash ของ base64 โดยไม่ต้องดาวน์โหลดก่อนตรวจ Cache
+    if req.prev_image_b64:
+        prev_identity = hashlib.sha1(req.prev_image_b64.encode("utf-8")).hexdigest()
+    else:
+        prev_identity = req.prev_image_url or "no-prev-image"
+    cache_payload = (
+        b"manhwa-prompt-v2\0"
+        + req.series_id.encode("utf-8", errors="replace")
+        + b"\0" + img_bytes
+        + b"\0" + prev_identity.encode("utf-8", errors="replace")
+        + b"\0" + memory_fingerprint.encode("utf-8")
+    )
+    cache_key = hashlib.sha256(cache_payload).hexdigest()
     cached = RESULT_CACHE.get(cache_key)
     if cached:
         RESULT_CACHE.move_to_end(cache_key)
         return {"cached": PageTranslation.model_validate_json(cached), "cache_key": cache_key}
 
-    # 2. โหลดความจำของเรื่องนี้
-    mem = load_memory(req.series_id)
+    # 2. โหลดภาพก่อนหน้าเฉพาะ Cache miss; ไม่จำเป็นต้องบล็อกการโหลดภาพหลัก
+    prev = await get_image(
+        http_client, req.prev_image_url, req.prev_image_b64, req.prev_image_mime, req.referer, False
+    )
+    t_img = time.perf_counter()
+    prev_bytes, prev_mime = prev if prev else (None, None)
+    if prev_mime and prev_mime not in SUPPORTED_MIMES:
+        prev_bytes = None
+
+    # 3. โหลดความจำของเรื่องนี้ (โหลดไว้ก่อนหน้าเพื่อใช้ตรวจ Cache แล้ว)
     glossary_text = "\n".join(f"- {item}" for item in mem["glossary"][-40:]) or "ยังไม่มีข้อมูล"
     recent_text = "\n".join(mem["recent_dialogues"][-15:]) or "ยังไม่มีบทสนทนาก่อนหน้า"
 
