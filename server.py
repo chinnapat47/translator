@@ -5,6 +5,7 @@ import base64
 import asyncio
 import hashlib
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from collections import OrderedDict
 from pathlib import Path
@@ -15,7 +16,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 from google import genai
 from google.genai import types
 from google.genai import errors as genai_errors
@@ -60,11 +61,11 @@ MODEL_CANDIDATES = [
         [
             *_env_models,
             os.environ.get("GEMINI_MODEL"),
-            # ทดลองความเร็ว: log เดิมของ 3.7-flash ช้า ~50 วินาทีกว่าจะได้บับเบิลแรก เลยลอง 3.5 ก่อน
-            # ถ้าอยากกลับไปให้ 3.7 มาก่อน ให้สลับบรรทัดนี้ หรือตั้ง GEMINI_MODEL บน Render
-            "gemini-3.5-flash",
+            # 3.7 คุณภาพคำแปลดีกว่า 3.5 จึงให้มาก่อน (ถ้าโควต้าเต็ม/ใช้ไม่ได้ จะไล่ลงไปตัวถัดไปเอง)
+            # ตั้ง GEMINI_MODEL / GEMINI_MODELS บน Render เพื่อบังคับลำดับเองได้
             "gemini-3.7-flash",
             "gemini-3.6-flash",
+            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",  # เร็วและโควต้าแยก ใช้เป็นตัวสำรองสุดท้าย
         ]
     )
@@ -109,11 +110,41 @@ class TranslateRequest(BaseModel):
     referer: str = ""
 
 
+def clean_thai_text(text: str) -> str:
+    """เก็บกวาดคำแปลให้อ่านสะอาดตา: ตัดช่องว่าง/ขึ้นบรรทัด/สัญลักษณ์ markdown ที่โมเดลเผลอใส่มา
+    และจัดวรรคตอนให้เป็นแบบที่คนไทยพิมพ์จริง (ไม่แตะเนื้อความ)"""
+    if not text:
+        return ""
+    t = unicodedata.normalize("NFC", text)
+    t = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff]", "", t)       # อักขระล่องหน
+    t = re.sub(r"(\*\*|__|`+)", "", t)                            # markdown ตัวหนา/โค้ด
+    t = re.sub(r"\s*[\r\n]+\s*", " ", t)                          # ขึ้นบรรทัดเอง -> เว้นวรรค (ให้เบราว์เซอร์ตัดบรรทัดให้)
+    t = re.sub(r"[ \t\u00a0\u3000]+", " ", t)
+    t = re.sub(r"\s+([!?.,…～~ๆ])", r"\1", t)                      # ไม่เว้นวรรคหน้า ! ? ... ๆ
+    t = re.sub(r"\.{4,}", "...", t)                                 # จุดไข่ปลายาวเกิน -> 3 จุด
+    t = re.sub(r"…{3,}", "……", t)
+    t = re.sub(r"([!?])\1{2,}", r"\1\1", t)                         # !!!! -> !!
+    t = re.sub(r"ๆ{2,}", "ๆ", t)
+    t = re.sub(r"([\u0e00-\u0e7f])\1{3,}", r"\1\1\1", t)         # ลากเสียงยาวเกิน (เช่น ววววว) -> สูงสุด 3 ตัว
+    t = t.strip()
+    # ตัดเครื่องหมายคำพูดที่ครอบทั้งประโยคโดยไม่จำเป็น
+    for a, b in (('"', '"'), ("“", "”"), ("'", "'")):
+        if len(t) > 2 and t[0] == a and t[-1] == b and a not in t[1:-1] and b not in t[1:-1]:
+            t = t[1:-1].strip()
+            break
+    return t
+
+
 class SpeechBubble(BaseModel):
     box_2d: list[float]     # [ymin, xmin, ymax, xmax] สเกล 0-1000
     speaker_desc: str       # เช่น "ชายผมดำ", "หญิงชุดนักเรียน", "กล่องบรรยาย"
     pronoun_style: str      # เช่น "ฉัน/นาย", "ข้า/เจ้า", "ผม/คุณ"
     thai_text: str          # คำแปลภาษาไทย
+
+    @field_validator("thai_text")
+    @classmethod
+    def _clean_text(cls, v: str) -> str:
+        return clean_thai_text(v)
 
 
 class PageTranslation(BaseModel):
@@ -443,7 +474,7 @@ async def prepare_translation(req: TranslateRequest) -> dict:
     else:
         prev_identity = req.prev_image_url or "no-prev-image"
     cache_payload = (
-        b"manhwa-prompt-v3\0"
+        b"manhwa-prompt-v4\0"
         + req.series_id.encode("utf-8", errors="replace")
         + b"\0" + img_bytes
         + b"\0" + prev_identity.encode("utf-8", errors="replace")
@@ -496,7 +527,8 @@ async def prepare_translation(req: TranslateRequest) -> dict:
 11. รักษา "เสียงเฉพาะตัว" ของตัวละครให้สม่ำเสมอทุกหน้า: คำลงท้าย (ค่ะ/คะ/นะ/โว้ย/จ้ะ/ฮะ ฯลฯ), การเรียกตัวเองและอีกฝ่าย, นิสัยการพูด (ตะกุกตะกัก ลากเสียง พูดห้วน สุภาพเกินเหตุ เรียกตัวเองด้วยชื่อตัวเอง) ถ้ามีข้อมูลในลิสต์ตัวละครให้ยึดตามนั้น
 12. รักษาสิ่งที่สื่ออารมณ์ไว้: คำอุทาน เสียงตกใจ/สะดุ้ง/ถอนหายใจ (เช่น อะ เอ๊ะ หวา ฮึ), การลากเสียง, ประโยคที่พูดไม่จบหรือสะดุด (...), เครื่องหมายอย่าง ! ? … ～ ♪ และข้อความที่ตัวใหญ่/ตัวหนาเพื่อสื่อว่าตะโกน อย่าตัดทิ้งเพื่อให้กระชับ
 13. เลือกระดับภาษา (สุภาพ/กันเอง/ห้วน) จากความสัมพันธ์ระหว่างผู้พูดกับผู้ฟัง เช่น รุ่นพี่-รุ่นน้อง ครู-นักเรียน เพื่อนสนิท คนแปลกหน้า ไม่ใช้ระดับเดียวกันทุกคน
-14. ถ้าเป็นแฟนเวิร์กของเกม/อนิเมะ/ซีรีส์ที่มีอยู่จริง (เช่น Genshin Impact, Blue Archive) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/สถานที่/ศัพท์ตามที่แฟนไทยหรือเกมฉบับไทยใช้ ถ้าไม่แน่ใจให้ทับศัพท์ให้สม่ำเสมอ และยึดลักษณะการพูดเฉพาะตัวของตัวละครในต้นฉบับเท่าที่แน่ใจ (เช่น Paimon เรียกตัวเองด้วยชื่อ) ห้ามเดาสิ่งที่ไม่รู้ ถ้าไม่รู้จักตัวละครให้ตีความจากภาพและบทสนทนา
+14. `thai_text` ต้องเป็นข้อความล้วนบรรทัดเดียว ห้ามใส่ markdown, เครื่องหมายคำพูดครอบทั้งประโยค, วงเล็บอธิบาย หรือคำว่า "แปล:" และกระชับเท่าที่ความหมายกับอารมณ์ยังครบ เพราะต้องใส่ในกรอบเดิมด้วยตัวอักษรขนาดพอดีอ่านง่าย
+15. ถ้าเป็นแฟนเวิร์กของเกม/อนิเมะ/ซีรีส์ที่มีอยู่จริง (เช่น Genshin Impact, Blue Archive) ให้ใส่ชื่อเรื่องต้นฉบับใน `detected_genre` ใช้ชื่อตัวละคร/สถานที่/ศัพท์ตามที่แฟนไทยหรือเกมฉบับไทยใช้ ถ้าไม่แน่ใจให้ทับศัพท์ให้สม่ำเสมอ และยึดลักษณะการพูดเฉพาะตัวของตัวละครในต้นฉบับเท่าที่แน่ใจ (เช่น Paimon เรียกตัวเองด้วยชื่อ) ห้ามเดาสิ่งที่ไม่รู้ ถ้าไม่รู้จักตัวละครให้ตีความจากภาพและบทสนทนา
 """
 
     contents = []
